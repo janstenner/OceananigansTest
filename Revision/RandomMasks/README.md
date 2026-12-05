@@ -1,0 +1,61 @@
+# RandomMasks — fixed-mask apprentice distillation
+
+Response to Reviewer 2, Major Comment 1: compare the GO/GR masks with randomly
+chosen and physically motivated single-group masks. This folder contains the
+first step, a single-mask distillation run used to estimate the training budget
+per mask.
+
+## What a run does
+
+`train_fixed_mask.jl` distills one MAT apprentice from the dense expert with a
+fixed GC or SC group mask. The mask never changes and no regularizer or
+proximal step is applied. Training corpus, batch size, learning rate,
+validation corpus, validation batch size, and the validation metric
+(autoregressive expert-action MSE, every 25 updates) are those of
+Package 7 (Fixed IC) and Package 8 (Varying IC). Initialization and batch order
+use the Package-7/8 seed plan of the chosen replicate.
+
+Stopping rule: with a target MSE, the run stops after
+`ceil(1.5 * U)` updates, where `U` is the first validated update with
+MSE <= target (`--extra-fraction` changes the 0.5). Without a target, or if the
+target is never reached, the run stops at the Package-7/8 budget
+(70,000 / 100,000 updates, `--max-updates` overrides).
+
+## Group numbering
+
+The groups are numbered exactly as in `get_row_groups`:
+
+- GC (32 groups): `index = 1 + phase + 4 (row - 1)`
+- SC (96 groups): `index = channel + 3 phase + 12 (row - 1)`
+
+with channel 1 = temperature (including positional encoding), 2 = vertical
+velocity, 3 = horizontal velocity, row 1-8 the vertical sensor index, and phase
+0-3 selecting the window columns `8 + phase + 4k`. The worker asserts this
+layout against `get_row_groups`.
+
+## Example runs (budget estimate)
+
+The two single-group Varying-IC masks with the lowest validation MSE per
+grouping, with their frozen Package-8 validation MSE as target:
+
+```bash
+julia --project=. Revision/RandomMasks/train_fixed_mask.jl --protocol varying --selected go-gc
+julia --project=. Revision/RandomMasks/train_fixed_mask.jl --protocol varying --selected gr-sc
+julia --project=. Revision/RandomMasks/plot_loss_curves.jl
+```
+
+`go-gc` is GC group 15 (row 4, all channels, target `3.0601e-4`, replicate 1);
+`gr-sc` is SC group 23 (row 2, vertical velocity, target `1.7644e-3`,
+replicate 2). The Varying runs need the complete Varying distillation corpus
+in `Expert_Apprentice_Distillation/worker_results/varying` (server).
+
+Arbitrary masks: `--grouping gc|sc --group INDEX` (repeatable) with optional
+`--target-mse`.
+
+## Output
+
+`results/<protocol>/<label>/rXX/` contains `results.jld2` (mask, losses,
+validation curve, hit/stop update, timings; saved every 1000 updates while
+running), `models.jld2` (final and best-validation model), `validation.csv`,
+and the plots written by `plot_loss_curves.jl`. Closed-loop test evaluation is
+not part of this step.

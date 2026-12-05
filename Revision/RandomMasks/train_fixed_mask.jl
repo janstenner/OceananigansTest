@@ -1,0 +1,349 @@
+# Distills one MAT apprentice from the dense expert with a fixed input mask.
+#
+# The mask consists of overlap-consistent GC or SC groups and stays fixed for
+# the whole run. No regularizer and no proximal step are used. The training
+# data, batch size, learning rate, validation corpus, and validation metric
+# (autoregressive expert-action MSE) are those of the Package-7/8 runs.
+#
+# Stopping rule: if a target validation MSE is given, training stops after
+# ceil((1 + extra_fraction) * U) updates, where U is the first validated update
+# with MSE <= target. Without a target, or if the target is never reached,
+# training runs for --max-updates updates.
+#
+# Examples (from the OceananigansTest project root):
+#   julia --project=. Revision/RandomMasks/train_fixed_mask.jl --protocol varying --selected go-gc
+#   julia --project=. Revision/RandomMasks/train_fixed_mask.jl --protocol varying --selected gr-sc
+#   julia --project=. Revision/RandomMasks/train_fixed_mask.jl --protocol varying --grouping sc --group 23
+using Dates
+using JLD2
+using Printf
+using StableRNGs
+using Statistics
+
+include(joinpath(@__DIR__, "RandomMasks.jl"))
+using .RandomMasks
+
+const RM_PROJECT_ROOT = normpath(joinpath(@__DIR__, "..", ".."))
+const RM_DISTILLATION_DIRECTORY = joinpath(RM_PROJECT_ROOT, "Revision", "Expert_Apprentice_Distillation")
+const RM_DEFAULT_RESULTS_ROOT = joinpath(@__DIR__, "results")
+
+function usage(io::IO = stdout)
+    println(io, """
+    Fixed-mask apprentice distillation.
+
+    Usage:
+      julia --project=. Revision/RandomMasks/train_fixed_mask.jl --protocol fixed|varying
+          (--selected CONFIG | --grouping gc|sc --group INDEX [--group INDEX ...])
+          [--target-mse VALUE] [--extra-fraction 0.5] [--replicate 1|2|3]
+          [--max-updates N] [--evaluation-interval N] [--save-interval N]
+          [--results-dir PATH] [--overwrite]
+
+    --selected CONFIG uses the frozen Package-7/8 candidate of CONFIG (go-gc,
+    go-sc, gr-gc, gr-sc, ...). Its validation MSE is the default target and its
+    replicate the default seed replicate.
+    """)
+end
+
+function parse_options(arguments)
+    values = Dict{String, Any}(
+        "protocol" => nothing, "selected" => nothing, "grouping" => nothing,
+        "target_mse" => nothing, "extra_fraction" => "0.5", "replicate" => nothing,
+        "max_updates" => nothing, "evaluation_interval" => nothing, "save_interval" => "1000",
+        "results_dir" => RM_DEFAULT_RESULTS_ROOT, "overwrite" => false,
+    )
+    groups = Int[]
+    index = 1
+    while index <= length(arguments)
+        argument = arguments[index]
+        if argument == "--help"
+            usage()
+            return nothing
+        elseif argument == "--overwrite"
+            values["overwrite"] = true
+            index += 1
+            continue
+        end
+        startswith(argument, "--") && index < length(arguments) || error("Invalid or incomplete argument '$argument'.")
+        key = replace(argument[3:end], "-" => "_")
+        if key == "group"
+            push!(groups, parse(Int, arguments[index + 1]))
+        else
+            haskey(values, key) || error("Unknown option '$argument'.")
+            values[key] = arguments[index + 1]
+        end
+        index += 2
+    end
+
+    isnothing(values["protocol"]) && error("--protocol is required.")
+    protocol = RandomMasks.normalize_protocol(values["protocol"])
+    settings = PROTOCOL_SETTINGS[protocol]
+
+    selection = nothing
+    if !isnothing(values["selected"])
+        isempty(groups) && isnothing(values["grouping"]) || error("--selected cannot be combined with --grouping/--group.")
+        selection = selected_candidate(protocol, lowercase(string(values["selected"])))
+        grouping = selection.grouping
+        groups = selection.groups
+    else
+        isnothing(values["grouping"]) && error("--grouping is required without --selected.")
+        grouping = RandomMasks.normalize_grouping(values["grouping"])
+        isempty(groups) && error("At least one --group is required without --selected.")
+    end
+    groups = sort!(unique(groups))
+    all(group -> 1 <= group <= group_count(grouping), groups) || error("Group indices must be in 1:$(group_count(grouping)).")
+
+    target_mse = if !isnothing(values["target_mse"])
+        parse(Float64, values["target_mse"])
+    elseif !isnothing(selection)
+        selection.validation_mse
+    else
+        nothing
+    end
+    isnothing(target_mse) || (isfinite(target_mse) && target_mse > 0) || error("--target-mse must be positive.")
+
+    replicate = if !isnothing(values["replicate"])
+        parse(Int, values["replicate"])
+    elseif !isnothing(selection)
+        selection.replicate
+    else
+        1
+    end
+
+    extra_fraction = parse(Float64, values["extra_fraction"])
+    extra_fraction >= 0 || error("--extra-fraction must be nonnegative.")
+    max_updates = isnothing(values["max_updates"]) ? settings.max_updates : parse(Int, values["max_updates"])
+    evaluation_interval = isnothing(values["evaluation_interval"]) ? settings.evaluation_interval :
+                          parse(Int, values["evaluation_interval"])
+    save_interval = parse(Int, values["save_interval"])
+    max_updates > 0 && evaluation_interval > 0 && save_interval > 0 || error("Update counts must be positive.")
+
+    label = length(groups) == 1 ? group_label(grouping, only(groups)) :
+            "$(grouping)_groups_" * join(groups, "-")
+    isnothing(selection) || (label = "selected_$(selection.configuration)__" * label)
+    directory = joinpath(abspath(string(values["results_dir"])), string(protocol), label, @sprintf("r%02d", replicate))
+
+    return (
+        protocol, settings, grouping, groups, selection, target_mse, extra_fraction, replicate,
+        seeds = seed_plan(protocol, replicate), max_updates, evaluation_interval, save_interval,
+        label, directory, overwrite = Bool(values["overwrite"]),
+    )
+end
+
+function configure_environment!(options)
+    protocol = string(options.protocol)
+    ENV["DISTILLATION_PROTOCOL"] = protocol
+    ENV["DISTILLATION_AUTOLOAD_PROTOCOL"] = protocol
+    ENV["DISTILLATION_SKIP_AUTOLOAD"] = "false"
+    ENV["DISTILLATION_GROUP_CHANNELS"] = string(options.grouping === :gc)
+    ENV["REVISION_RUN_SEED"] = string(options.seeds.apprentice_seed)
+    ENV["DISTILLATION_$(uppercase(protocol))_EXPERT_PATH"] =
+        joinpath(RM_DISTILLATION_DIRECTORY, "experts", protocol, "agent.jld2")
+    ENV["DISTILLATION_WORKER_DIRECTORY"] = joinpath(RM_DISTILLATION_DIRECTORY, "worker_results", protocol)
+    ENV["DISTILLATION_ALLOW_FRESH_EXPERT"] = "false"
+    ENV["REVISION_RUN_DIRECTORY"] = joinpath(options.directory, "runtime")
+    ENV["DISTILLATION_OUTPUT_DIRECTORY"] = joinpath(options.directory, "apprentice_output")
+    return nothing
+end
+
+# --- Everything below runs after Expert_Apprentice.jl has been included. ---
+
+function build_fixed_mask(options)
+    row_groups = regularizer_groups(apprentice; group_rows_by_overlap = true, group_channels = options.grouping === :gc)
+    length(row_groups) == group_count(options.grouping) || error("Unexpected number of $(options.grouping) groups.")
+    for group in options.groups
+        sort(row_groups[group]) == group_local_indices(options.grouping, group) || error(
+            "Group $group of get_row_groups does not match the documented (channel, phase, row) layout.",
+        )
+    end
+    active_groups = falses(length(row_groups))
+    active_groups[options.groups] .= true
+    mask = local_input_mask(row_groups, active_groups, size(env.state, 1))
+    if !isnothing(options.selection)
+        mask == options.selection.mask || error("Rebuilt mask differs from the frozen selected mask.")
+    end
+    global_mask = global_input_mask(mask)
+    return (; mask, active_groups, global_mask, active_inputs = count(global_mask), local_active_inputs = count(!iszero, mask))
+end
+
+function training_step!(model, observations, expert_actions)
+    batch_loss = Ref(NaN)
+    encoder_gradient, decoder_gradient = Flux.gradient(model.encoder, model.decoder) do trial_encoder, trial_decoder
+        representation, _ = trial_encoder(observations)
+        action_dimension = size(trial_decoder.embedding.weight, 2)
+        shifted_actions = cat(
+            zeros(Float32, action_dimension, 1, size(observations, 3)),
+            expert_actions[:, 1:end-1, :];
+            dims = 2,
+        )
+        predicted_actions, _ = trial_decoder(shifted_actions, representation)
+        loss = mean(abs2, predicted_actions .- expert_actions)
+        Zygote.ignore() do
+            batch_loss[] = Float64(loss)
+        end
+        return loss
+    end
+    Flux.update!(model.encoder_state_tree, model.encoder, encoder_gradient)
+    Flux.update!(model.decoder_state_tree, model.decoder, decoder_gradient)
+    return batch_loss[]
+end
+
+function save_progress!(options, fixed_mask, history; status, model = nothing, best_model = nothing)
+    entries = (
+        status = status,
+        saved_at = string(Dates.now()),
+        protocol = options.protocol,
+        grouping = options.grouping,
+        groups = options.groups,
+        group_descriptions = [group_coordinates(options.grouping, group) for group in options.groups],
+        label = options.label,
+        selected_source = isnothing(options.selection) ? nothing : Dict(pairs(options.selection)),
+        replicate = options.replicate,
+        apprentice_seed = options.seeds.apprentice_seed,
+        batch_seed = options.seeds.batch_seed,
+        expert_identifier = string(DISTILLATION_EXPERT_METADATA[:identifier]),
+        batch_size = options.settings.batch_size,
+        validation_batch_size = options.settings.validation_batch_size,
+        learning_rate = Float64(learning_rate),
+        evaluation_interval = options.evaluation_interval,
+        max_updates = options.max_updates,
+        target_mse = options.target_mse,
+        extra_fraction = options.extra_fraction,
+        mask = fixed_mask.mask,
+        global_mask = BitArray(fixed_mask.global_mask),
+        active_inputs = fixed_mask.active_inputs,
+        local_active_inputs = fixed_mask.local_active_inputs,
+        training_loss = history.training_loss,
+        validation_updates = history.validation_updates,
+        validation_mse = history.validation_mse,
+        validation_elapsed_seconds = history.validation_elapsed_seconds,
+        hit_update = history.hit_update[],
+        stop_update = history.stop_update[],
+        best_validation_mse = history.best_mse[],
+        best_validation_update = history.best_update[],
+        training_seconds = history.training_seconds[],
+        validation_seconds = history.validation_seconds[],
+    )
+    atomic_save(joinpath(options.directory, "results.jld2"); entries...)
+    if !isnothing(model)
+        atomic_save(joinpath(options.directory, "models.jld2");
+            final_model = model, final_update = length(history.training_loss),
+            best_model = best_model, best_update = history.best_update[], mask = fixed_mask.mask)
+    end
+    return nothing
+end
+
+function write_validation_csv(options, history)
+    open(joinpath(options.directory, "validation.csv"), "w") do io
+        println(io, "update,validation_mse,elapsed_seconds")
+        for (update, mse, seconds) in zip(history.validation_updates, history.validation_mse, history.validation_elapsed_seconds)
+            @printf(io, "%d,%.10g,%.3f\n", update, mse, seconds)
+        end
+    end
+end
+
+function run_fixed_mask(options)
+    results_path = joinpath(options.directory, "results.jld2")
+    if isfile(results_path) && !options.overwrite && JLD2.load(results_path, "status") === :complete
+        println("Skipping complete run: $(options.directory)")
+        return nothing
+    end
+    Float64(learning_rate) == options.settings.learning_rate || error("Unexpected apprentice learning rate $learning_rate.")
+    EXPERT_APPRENTICE_ARCHITECTURE === :mat || error("This script trains the MAT apprentice only.")
+
+    train_dataset = distillation_dataset(options.protocol, :train)
+    validation_dataset = distillation_dataset(options.protocol, :validation)
+    for split in (:train, :validation)
+        coverage = distillation_coverage(options.protocol, split)
+        coverage.complete || error("Incomplete $(options.protocol)/$split corpus: $(coverage.actual) of $(coverage.expected).")
+    end
+    string(train_dataset[:expert_identifier]) == string(DISTILLATION_EXPERT_METADATA[:identifier]) ||
+        error("Training corpus and loaded expert differ.")
+
+    fixed_mask = build_fixed_mask(options)
+    model = apprentice
+    # Masked inputs are zero, so their embedding weights never receive a gradient.
+    # Zeroing them makes the stored model itself carry the mask.
+    embedding = input_embedding_weight(model)
+    embedding[:, iszero.(fixed_mask.mask)] .= 0
+
+    println("Fixed-mask apprentice: $(options.label)")
+    println("  protocol/grouping/groups: $(options.protocol) / $(options.grouping) / $(options.groups)")
+    println("  global/local active inputs: $(fixed_mask.active_inputs) / $(fixed_mask.local_active_inputs)")
+    println("  replicate/seeds: $(options.replicate) / $(options.seeds.apprentice_seed), $(options.seeds.batch_seed)")
+    println("  batch/validation batch: $(options.settings.batch_size) / $(options.settings.validation_batch_size)")
+    println("  target MSE: $(something(options.target_mse, "none")); extra fraction: $(options.extra_fraction); cap: $(options.max_updates)")
+    println("  output: $(options.directory)")
+
+    history = (
+        training_loss = Float64[], validation_updates = Int[], validation_mse = Float64[],
+        validation_elapsed_seconds = Float64[], hit_update = Ref{Union{Nothing, Int}}(nothing),
+        stop_update = Ref(options.max_updates), best_mse = Ref(Inf), best_update = Ref(0),
+        training_seconds = Ref(0.0), validation_seconds = Ref(0.0),
+    )
+    best_model = deepcopy(model)
+    # Same batch-order construction as train_apprentice! in the Package-7/8 runs.
+    training_rng = StableRNG(options.seeds.batch_seed)
+    sampler = DistillationBatchSampler(Int(train_dataset[:sample_count]), training_rng)
+    broadcast_mask = reshape(fixed_mask.mask, :, 1, 1)
+    started = time()
+
+    function validate!(update)
+        validation_started = time()
+        mse = evaluate_expert_matching(model, validation_dataset, fixed_mask.mask;
+            batch_size = options.settings.validation_batch_size, prediction_mode = :autoregressive)
+        history.validation_seconds[] += time() - validation_started
+        push!(history.validation_updates, update)
+        push!(history.validation_mse, mse)
+        push!(history.validation_elapsed_seconds, time() - started)
+        if mse < history.best_mse[]
+            history.best_mse[] = mse
+            history.best_update[] = update
+            best_model = deepcopy(model)
+        end
+        if !isnothing(options.target_mse) && isnothing(history.hit_update[]) && mse <= options.target_mse
+            history.hit_update[] = update
+            history.stop_update[] = min(options.max_updates, max(update, ceil(Int, (1 + options.extra_fraction) * update)))
+            @printf("  target reached at update %d (MSE %.4e); stopping at update %d\n", update, mse, history.stop_update[])
+        end
+        return mse
+    end
+
+    validate!(0)
+    update = 0
+    while update < history.stop_update[]
+        update += 1
+        indices = next_batch_indices!(sampler, options.settings.batch_size, training_rng)
+        batch = distillation_batch(train_dataset, indices; actuator_sensor_indices = actuators_to_sensors, window_size)
+        step_started = time()
+        loss = training_step!(model, batch.observations .* broadcast_mask, batch.expert_actions)
+        history.training_seconds[] += time() - step_started
+        isfinite(loss) && model_is_finite(model) || error("Non-finite loss or parameters at update $update.")
+        push!(history.training_loss, loss)
+
+        if mod(update, options.evaluation_interval) == 0 || update == history.stop_update[]
+            mse = validate!(update)
+            if mod(update, 20 * options.evaluation_interval) == 0
+                @printf("  update %7d  train %.4e  validation %.4e  best %.4e  %.1f s\n",
+                    update, loss, mse, history.best_mse[], time() - started)
+            end
+        end
+        mod(update, options.save_interval) == 0 && save_progress!(options, fixed_mask, history; status = :running)
+    end
+
+    all(iszero, input_embedding_weight(model)[:, iszero.(fixed_mask.mask)]) || error("Masked embedding weights became nonzero.")
+    save_progress!(options, fixed_mask, history; status = :complete, model, best_model)
+    write_validation_csv(options, history)
+    @printf("Completed %d updates in %.1f s (training %.1f s, validation %.1f s). Target hit: %s\n",
+        update, time() - started, history.training_seconds[], history.validation_seconds[],
+        something(history.hit_update[], "no"))
+    return nothing
+end
+
+if abspath(PROGRAM_FILE) == abspath(@__FILE__)
+    options = parse_options(ARGS)
+    if !isnothing(options)
+        configure_environment!(options)
+        include(joinpath(RM_DISTILLATION_DIRECTORY, "Expert_Apprentice.jl"))
+        Base.invokelatest(run_fixed_mask, options)
+    end
+end

@@ -1,0 +1,157 @@
+# Shared, environment-free helpers for the fixed-mask apprentice experiments.
+#
+# A "fixed mask" is a set of overlap-consistent input groups (the same groups
+# that GO/GR prune) that is chosen before training and never changes. The
+# apprentice is distilled from the dense expert with this mask and without any
+# regularizer.
+module RandomMasks
+
+using JLD2
+using Printf
+
+include(joinpath(@__DIR__, "..", "Package7", "Package7Study.jl"))
+include(joinpath(@__DIR__, "..", "Package8", "Package8Study.jl"))
+
+export PROTOCOL_SETTINGS, CHANNEL_NAMES, WINDOW_SIZE, WINDOW_CENTER, AGENT_DELTA,
+       VERTICAL_SENSORS, group_count, group_coordinates, group_index, group_local_indices,
+       group_label, seed_plan, selected_candidate, atomic_save
+
+const CHANNEL_NAMES = ("temperature", "vertical_velocity", "horizontal_velocity")
+const WINDOW_SIZE = 15
+const WINDOW_CENTER = 8
+const AGENT_DELTA = 4
+const VERTICAL_SENSORS = 8
+
+# Settings of the regularized Package-7/8 runs that the fixed-mask runs mirror.
+# `max_updates` is only a safety cap equal to the regularized budget.
+const PROTOCOL_SETTINGS = Dict(
+    :fixed => (
+        batch_size = Package7Study.P7_BATCH_SIZE,
+        validation_batch_size = Package7Study.P7_VALIDATION_BATCH_SIZE,
+        learning_rate = Package7Study.P7_LEARNING_RATE,
+        evaluation_interval = Package7Study.P7_EVALUATION_INTERVAL,
+        max_updates = Package7Study.P7_UPDATES,
+        selection_root = joinpath(@__DIR__, "..", "Package7", "results", "260830_173924"),
+        experiment = :package7_fixed_regularizer_comparison,
+    ),
+    :varying => (
+        batch_size = Package8Study.P8_BATCH_SIZE,
+        validation_batch_size = Package8Study.P8_VALIDATION_BATCH_SIZE,
+        learning_rate = Package8Study.P8_LEARNING_RATE,
+        evaluation_interval = Package8Study.P8_EVALUATION_INTERVAL,
+        max_updates = Package8Study.P8_UPDATES,
+        selection_root = joinpath(@__DIR__, "..", "Package8", "results", "260830_231109"),
+        experiment = :package8_varying_regularizer_comparison,
+    ),
+)
+
+function normalize_protocol(value)::Symbol
+    protocol = Symbol(lowercase(strip(string(value))))
+    haskey(PROTOCOL_SETTINGS, protocol) || throw(ArgumentError("Protocol must be fixed or varying, got '$value'."))
+    return protocol
+end
+
+function normalize_grouping(value)::Symbol
+    grouping = Symbol(lowercase(strip(string(value))))
+    grouping in (:gc, :sc) || throw(ArgumentError("Grouping must be gc or sc, got '$value'."))
+    return grouping
+end
+
+# Same apprentice-initialization and batch-order seeds as the Package-7/8 replicates.
+function seed_plan(protocol, replicate::Integer)
+    return normalize_protocol(protocol) === :fixed ?
+        Package7Study.seed_plan(replicate) : Package8Study.seed_plan(replicate)
+end
+
+group_count(grouping) = normalize_grouping(grouping) === :gc ?
+    AGENT_DELTA * VERTICAL_SENSORS : length(CHANNEL_NAMES) * AGENT_DELTA * VERTICAL_SENSORS
+
+# Group numbering follows `get_row_groups` in Expert_Apprentice.jl: the stencil is
+# reshaped column-major as (channel, phase, row) for SC and (phase, row) for GC.
+# `phase` in 0:3 selects the window columns WINDOW_CENTER + phase + 4k.
+function group_coordinates(grouping, index::Integer)
+    g = normalize_grouping(grouping)
+    1 <= index <= group_count(g) || throw(ArgumentError("Group index $index is outside 1:$(group_count(g))."))
+    zero_based = index - 1
+    if g === :gc
+        phase = zero_based % AGENT_DELTA
+        row = zero_based ÷ AGENT_DELTA + 1
+        return (channel = nothing, phase, row)
+    end
+    channel = zero_based % 3 + 1
+    phase = (zero_based ÷ 3) % AGENT_DELTA
+    row = zero_based ÷ (3 * AGENT_DELTA) + 1
+    return (; channel, phase, row)
+end
+
+function group_index(grouping; channel = nothing, phase::Integer, row::Integer)
+    g = normalize_grouping(grouping)
+    0 <= phase < AGENT_DELTA || throw(ArgumentError("phase must be in 0:3."))
+    1 <= row <= VERTICAL_SENSORS || throw(ArgumentError("row must be in 1:$VERTICAL_SENSORS."))
+    g === :gc && return 1 + phase + AGENT_DELTA * (row - 1)
+    channel isa Integer && 1 <= channel <= 3 || throw(ArgumentError("SC groups need channel in 1:3."))
+    return channel + 3 * phase + 3 * AGENT_DELTA * (row - 1)
+end
+
+# Independent construction of the local (360-entry) input indices of one group.
+# The worker asserts that this agrees with `get_row_groups`.
+function group_local_indices(grouping, index::Integer)
+    coordinates = group_coordinates(grouping, index)
+    channels = isnothing(coordinates.channel) ? (1:3) : (coordinates.channel:coordinates.channel)
+    columns = [column for column in 1:WINDOW_SIZE if mod(column - WINDOW_CENTER - coordinates.phase, AGENT_DELTA) == 0]
+    linear = LinearIndices((3, WINDOW_SIZE, VERTICAL_SENSORS))
+    return sort!([linear[channel, column, coordinates.row] for channel in channels for column in columns])
+end
+
+function group_label(grouping, index::Integer)
+    c = group_coordinates(grouping, index)
+    channel = isnothing(c.channel) ? "all_channels" : CHANNEL_NAMES[c.channel]
+    return @sprintf("%s_g%02d_row%d_phase%d_%s", lowercase(string(normalize_grouping(grouping))), index, c.row, c.phase, channel)
+end
+
+# Reads the frozen, validation-selected candidate of a Package-7/8 configuration
+# (for example "go-gc"). Only validation information is used: the returned
+# target is the candidate's validation MSE.
+function selected_candidate(protocol, configuration::AbstractString)
+    settings = PROTOCOL_SETTINGS[normalize_protocol(protocol)]
+    path = abspath(joinpath(settings.selection_root, configuration, "analysis", "selected_test_candidate.jld2"))
+    isfile(path) || error("Frozen selection is missing: $path")
+    selection = JLD2.load(path)
+    Bool(selection["frozen_before_test"]) || error("Selection was not frozen before testing: $path")
+    Bool(get(selection, "selection_uses_test_data", false)) && error("Selection used test data: $path")
+    Symbol(selection["experiment"]) === settings.experiment || error("Unexpected experiment in $path")
+    candidate = selection["candidate"]
+    string(candidate[:configuration]) == configuration || error("Configuration mismatch in $path")
+    group_mask = Bool.(collect(candidate[:group_mask]))
+    return (
+        path,
+        configuration,
+        grouping = endswith(configuration, "-gc") ? :gc : :sc,
+        groups = findall(group_mask),
+        mask = Float32.(collect(candidate[:mask])),
+        validation_mse = Float64(candidate[:validation_matching]),
+        replicate = Int(candidate[:replicate]),
+        update = Int(candidate[:update]),
+        threshold_value = Float64(candidate[:threshold_value]),
+        regularization_strength = Float64(candidate[:regularization_strength]),
+        candidate_id = string(candidate[:candidate_id]),
+    )
+end
+
+function atomic_save(path::AbstractString; entries...)
+    mkpath(dirname(path))
+    temporary = path * ".tmp.$(getpid()).$(time_ns())"
+    try
+        JLD2.jldopen(temporary, "w") do file
+            for (key, value) in pairs(entries)
+                file[string(key)] = value
+            end
+        end
+        mv(temporary, path; force = true)
+    finally
+        isfile(temporary) && rm(temporary; force = true)
+    end
+    return abspath(path)
+end
+
+end

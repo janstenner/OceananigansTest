@@ -264,6 +264,18 @@ Sparse Sensing paper.
   candidates use magenta size-14 stars with white outlines, matching GO
   Sensitivity. Quality lines/text retain their red gradient. Clouds use size 5
   and 16 log-MSE bins; fronts are blue with width 3 and filled size-7 circles.
+- `RandomMasks/`: Second-review (Reviewer 2, Major Comment 1) fixed-mask
+  baseline. `train_fixed_mask.jl` distills one MAT apprentice with a fixed
+  GC/SC group mask, no regularizer, and the Package-7/8 corpus, batch sizes,
+  learning rate, seeds, and autoregressive validation MSE every 25 updates.
+  With a target MSE it stops at `ceil(1.5 U)` updates after the first hit `U`,
+  otherwise at the Package-7/8 budget. `--selected CONFIG` rebuilds a frozen
+  Package-7/8 mask (target = its validation MSE, seeds = its replicate);
+  `--grouping gc|sc --group INDEX` takes any mask. `RandomMasks.jl` holds the
+  environment-free group numbering (GC `1+phase+4(row-1)`, SC
+  `channel+3phase+12(row-1)`), asserted against `get_row_groups`.
+  `plot_loss_curves.jl` writes per-run and overview loss plots plus a timing
+  table. Created 2026-12-05; no run has been started yet.
 - `Higher_Ra_Study/Higher_Ra_Study.md`: Implemented expert extraction, local
   distillation corpora, unactuated baselines, and GO/GR production workflow.
 
