@@ -36,11 +36,14 @@ function usage(io::IO = stdout)
           (--selected CONFIG | --grouping gc|sc --group INDEX [--group INDEX ...])
           [--target-mse VALUE] [--extra-fraction 0.5] [--replicate 1|2|3]
           [--max-updates N] [--evaluation-interval N] [--save-interval N]
-          [--results-dir PATH] [--overwrite]
+          [--results-dir PATH] [--done-file PATH] [--overwrite]
 
     --selected CONFIG uses the frozen Package-7/8 candidate of CONFIG (go-gc,
     go-sc, gr-gc, gr-sc, ...). Its validation MSE is the default target and its
     replicate the default seed replicate.
+    Without a target the run performs exactly --max-updates updates.
+    --done-file PATH is created after a complete run; the queue scheduler uses
+    it to skip finished jobs without starting Julia.
     """)
 end
 
@@ -49,7 +52,7 @@ function parse_options(arguments)
         "protocol" => nothing, "selected" => nothing, "grouping" => nothing,
         "target_mse" => nothing, "extra_fraction" => "0.5", "replicate" => nothing,
         "max_updates" => nothing, "evaluation_interval" => nothing, "save_interval" => "1000",
-        "results_dir" => RM_DEFAULT_RESULTS_ROOT, "overwrite" => false,
+        "results_dir" => RM_DEFAULT_RESULTS_ROOT, "done_file" => nothing, "overwrite" => false,
     )
     groups = Int[]
     index = 1
@@ -126,6 +129,7 @@ function parse_options(arguments)
         protocol, settings, grouping, groups, selection, target_mse, extra_fraction, replicate,
         seeds = seed_plan(protocol, replicate), max_updates, evaluation_interval, save_interval,
         label, directory, overwrite = Bool(values["overwrite"]),
+        done_file = isnothing(values["done_file"]) ? nothing : abspath(string(values["done_file"])),
     )
 end
 
@@ -241,10 +245,18 @@ function write_validation_csv(options, history)
     end
 end
 
+function mark_done(options)
+    isnothing(options.done_file) && return nothing
+    mkpath(dirname(options.done_file))
+    write(options.done_file, options.directory * "\n")
+    return nothing
+end
+
 function run_fixed_mask(options)
     results_path = joinpath(options.directory, "results.jld2")
     if isfile(results_path) && !options.overwrite && JLD2.load(results_path, "status") === :complete
         println("Skipping complete run: $(options.directory)")
+        mark_done(options)
         return nothing
     end
     Float64(learning_rate) == options.settings.learning_rate || error("Unexpected apprentice learning rate $learning_rate.")
@@ -331,8 +343,11 @@ function run_fixed_mask(options)
     end
 
     all(iszero, input_embedding_weight(model)[:, iszero.(fixed_mask.mask)]) || error("Masked embedding weights became nonzero.")
+    isnothing(options.target_mse) && update != options.max_updates &&
+        error("Run without target stopped after $update instead of $(options.max_updates) updates.")
     save_progress!(options, fixed_mask, history; status = :complete, model, best_model)
     write_validation_csv(options, history)
+    mark_done(options)
     @printf("Completed %d updates in %.1f s (training %.1f s, validation %.1f s). Target hit: %s\n",
         update, time() - started, history.training_seconds[], history.validation_seconds[],
         something(history.hit_update[], "no"))
@@ -344,6 +359,13 @@ if abspath(PROGRAM_FILE) == abspath(@__FILE__)
     if !isnothing(options)
         configure_environment!(options)
         include(joinpath(RM_DISTILLATION_DIRECTORY, "Expert_Apprentice.jl"))
+        # `using PlotlyJS` in the run file starts a headless Chromium (Kaleido)
+        # in every worker. Training never plots, so stop it again.
+        try
+            Base.invokelatest(PlotlyJS.PlotlyKaleido.kill_kaleido)
+        catch exception
+            @warn "Could not stop Kaleido." exception
+        end
         Base.invokelatest(run_fixed_mask, options)
     end
 end

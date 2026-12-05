@@ -52,6 +52,38 @@ in `Expert_Apprentice_Distillation/worker_results/varying` (server).
 Arbitrary masks: `--grouping gc|sc --group INDEX` (repeatable) with optional
 `--target-mse`.
 
+## Full single-group scan
+
+All 32 GC and 96 SC single-group masks, Varying IC, replicate 1, exactly
+100,000 updates each (no target, no early stopping), 15 parallel workers with
+`OPENBLAS_NUM_THREADS=3` and `OMP_NUM_THREADS=1`:
+
+```bash
+bash Revision/RandomMasks/launch_tmux.sh --dry-run
+bash Revision/RandomMasks/launch_tmux.sh
+tmux attach -t rm_scheduler
+```
+
+`launch_tmux.sh` starts the tmux session `rm_scheduler`, which runs
+`run_queue.sh`. The scheduler starts one tmux session `rmq_<protocol>_<grouping><index>_rXX`
+per mask and starts the next mask whenever fewer than 15 `rmq_` sessions
+remain. Worker logs and done markers are in `results/queue/logs` and
+`results/queue/done`. Relaunching skips masks with a done marker and masks
+whose session is still running, so failed or interrupted masks are retried
+(an interrupted mask restarts from update 0). Options: `--parallel`,
+`--updates`, `--replicate`, `--openblas-threads`, `--groupings`, `--protocol`.
+
+Plateau check after the scan:
+
+```bash
+julia --project=. Revision/RandomMasks/analyze_plateau.jl --window 10000
+```
+
+It reports, per mask, the relative drop of the running-best and of the
+1,000-update rolling-mean validation MSE over the last 10,000 updates, writes
+`results/<protocol>/plateau_rXX.csv`, and prints the maximum, the median, and
+the number of masks above 1%.
+
 ## Output
 
 `results/<protocol>/<label>/rXX/` contains `results.jld2` (mask, losses,

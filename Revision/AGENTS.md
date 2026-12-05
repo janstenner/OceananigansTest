@@ -275,7 +275,16 @@ Sparse Sensing paper.
   environment-free group numbering (GC `1+phase+4(row-1)`, SC
   `channel+3phase+12(row-1)`), asserted against `get_row_groups`.
   `plot_loss_curves.jl` writes per-run and overview loss plots plus a timing
-  table. Created 2026-12-05; no run has been started yet.
+  table. Created 2026-12-05.
+  Full scan: `launch_tmux.sh` starts session `rm_scheduler` running
+  `run_queue.sh`, which keeps 15 worker sessions `rmq_<protocol>_<grouping><index>_rXX`
+  alive (OpenBLAS 3, OMP 1) for all 32 GC + 96 SC masks, Varying IC,
+  replicate 1, exactly 100,000 updates without target. Done markers in
+  `results/queue/done` make relaunches skip complete masks. Workers stop the
+  Kaleido Chromium that `using PlotlyJS` starts. `analyze_plateau.jl` reports
+  the relative running-best and smoothed validation-MSE drop over the last
+  10,000 updates. The two `--selected` budget runs (2026-12-05) were stopped
+  early because they ran without thread limits.
 - `Higher_Ra_Study/Higher_Ra_Study.md`: Implemented expert extraction, local
   distillation corpora, unactuated baselines, and GO/GR production workflow.
 
