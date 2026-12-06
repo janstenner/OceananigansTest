@@ -285,6 +285,20 @@ Sparse Sensing paper.
   the relative running-best and smoothed validation-MSE drop over the last
   10,000 updates. The two `--selected` budget runs (2026-12-05) were stopped
   early because they ran without thread limits.
+  `make_mask_loss_maps.jl` draws the best validation MSE of every mask as an
+  agent-window map (4 segment columns, offsets -2..+1, x 8 rows; SC fields
+  split into T/w/u; Package-8 GO/GR masks outlined) and writes
+  `scan_summary_rXX.csv`. The Varying replicate-1 scan finished on 2026-12-06
+  (128/128, ~55 min per mask with 15 parallel). The masks have not reached a
+  plateau (median running-best drop 6.3% over the last 10k updates), but the
+  ranking is stable: Spearman 0.996 between best MSE at 50k and 100k.
+  Closed-loop tests: `test_fixed_mask.jl` runs the best-validation model of one
+  mask on the eight Varying test episodes with the Package-8 terminal-test
+  procedure (no corpus load, per-episode resume files in `test_best/`).
+  `launch_tmux.sh --test` schedules all masks in session `rm_test_scheduler`
+  (`rmt_` workers, `results/queue_test`). `make_mask_loss_maps.jl` then also
+  draws test maps (percent above the expert, colour range expert-unactuated),
+  `validation_vs_test`, and prints the test summary.
 - `Higher_Ra_Study/Higher_Ra_Study.md`: Implemented expert extraction, local
   distillation corpora, unactuated baselines, and GO/GR production workflow.
 

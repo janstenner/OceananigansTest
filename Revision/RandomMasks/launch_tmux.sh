@@ -5,10 +5,14 @@
 #
 #   bash Revision/RandomMasks/launch_tmux.sh            # all 32 GC + 96 SC masks
 #   bash Revision/RandomMasks/launch_tmux.sh --dry-run  # print the plan only
+#   bash Revision/RandomMasks/launch_tmux.sh --test     # closed-loop tests of the trained masks
 #
 # Every job trains one single-group mask for exactly --updates updates (no
 # target MSE, no early stopping). Relaunching skips jobs with a done marker,
-# so failed or interrupted jobs are retried.
+# so failed or interrupted jobs are retried. With --test the scheduler runs in
+# session "rm_test_scheduler", starts "rmt_..." sessions with test_fixed_mask.jl
+# (eight held-out test episodes per mask, best-validation model), and keeps its
+# logs and done markers in results/queue_test.
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,6 +27,7 @@ omp_threads=1
 groupings="gc sc"
 scheduler_session="rm_scheduler"
 dry_run=false
+mode="train"
 
 usage() {
     cat <<EOF
@@ -34,6 +39,7 @@ Usage: bash Revision/RandomMasks/launch_tmux.sh [options]
   --openblas-threads N       default: ${openblas_threads}
   --omp-threads N            default: ${omp_threads}
   --groupings "gc sc"        default: "${groupings}"
+  --test                     run the closed-loop tests instead of training
   --dry-run                  print the plan without starting anything
 EOF
 }
@@ -47,6 +53,7 @@ while (($# > 0)); do
         --openblas-threads) openblas_threads="$2"; shift 2 ;;
         --omp-threads) omp_threads="$2"; shift 2 ;;
         --groupings) groupings="$2"; shift 2 ;;
+        --test) mode="test"; shift ;;
         --dry-run) dry_run=true; shift ;;
         --help|-h) usage; exit 0 ;;
         *) echo "Unknown option $1" >&2; usage >&2; exit 2 ;;
@@ -62,17 +69,27 @@ for grouping in $groupings; do
 done
 
 state_dir="${script_dir}/results/queue"
+worker_prefix="rmq"
+if [[ "$mode" == "test" ]]; then
+    state_dir="${script_dir}/results/queue_test"
+    scheduler_session="rm_test_scheduler"
+    worker_prefix="rmt"
+fi
 job_count=0
 for grouping in $groupings; do
     [[ "$grouping" == "gc" ]] && job_count=$((job_count + 32)) || job_count=$((job_count + 96))
 done
 
-echo "Fixed-mask scan"
+echo "Fixed-mask scan (${mode})"
 echo "  protocol=${protocol} groupings='${groupings}' jobs=${job_count}"
-echo "  updates=${updates} (exact) replicate=${replicate} parallel=${parallel}"
+if [[ "$mode" == "train" ]]; then
+    echo "  updates=${updates} (exact) replicate=${replicate} parallel=${parallel}"
+else
+    echo "  closed-loop test: 8 Varying test episodes per mask, best-validation model, replicate=${replicate} parallel=${parallel}"
+fi
 echo "  OPENBLAS_NUM_THREADS=${openblas_threads} OMP_NUM_THREADS=${omp_threads}"
 echo "  logs/done markers: ${state_dir}"
-echo "  scheduler session: ${scheduler_session}; worker sessions: rmq_${protocol}_<grouping><index>_r$(printf '%02d' "$replicate")"
+echo "  scheduler session: ${scheduler_session}; worker sessions: ${worker_prefix}_${protocol}_<grouping><index>_r$(printf '%02d' "$replicate")"
 
 if [[ "$dry_run" == true ]]; then
     echo "Dry run: nothing started."
@@ -87,8 +104,8 @@ fi
 
 mkdir -p "${state_dir}/logs"
 scheduler_log="${state_dir}/logs/scheduler_$(date '+%Y%m%dT%H%M%S').log"
-printf -v scheduler_command 'bash %q %q %q %q %q %q %q %q %q %q 2>&1 | tee -a %q' \
+printf -v scheduler_command 'bash %q %q %q %q %q %q %q %q %q %q %q 2>&1 | tee -a %q' \
     "${script_dir}/run_queue.sh" "$protocol" "$parallel" "$updates" "$replicate" \
-    "$openblas_threads" "$omp_threads" "$groupings" "$project_root" "$state_dir" "$scheduler_log"
+    "$openblas_threads" "$omp_threads" "$groupings" "$project_root" "$state_dir" "$mode" "$scheduler_log"
 tmux new-session -d -s "$scheduler_session" "$scheduler_command"
 echo "Started. Follow with: tmux attach -t ${scheduler_session}   (log: ${scheduler_log})"

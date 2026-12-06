@@ -89,5 +89,43 @@ the number of masks above 1%.
 `results/<protocol>/<label>/rXX/` contains `results.jld2` (mask, losses,
 validation curve, hit/stop update, timings; saved every 1000 updates while
 running), `models.jld2` (final and best-validation model), `validation.csv`,
-and the plots written by `plot_loss_curves.jl`. Closed-loop test evaluation is
-not part of this step.
+and the plots written by `plot_loss_curves.jl`.
+
+## Closed-loop tests
+
+```bash
+bash Revision/RandomMasks/launch_tmux.sh --test --dry-run
+bash Revision/RandomMasks/launch_tmux.sh --test
+tmux attach -t rm_test_scheduler
+```
+
+`test_fixed_mask.jl` tests the best-validation model of one trained mask on
+the eight held-out Varying test episodes (2 test bases x 2 mirrors x offsets
+0/20, 200 control steps) with the Package-8 terminal-test procedure and
+records the full-state Nusselt number `state_Nu` after every step. The model
+choice uses validation data only (`--model final` tests the final model
+instead). The test needs no distillation corpus. Each episode is stored in
+`<label>/rXX/test_best/episodes/`, so an interrupted test resumes; the summary
+is `test_best/test_results.jld2`. The scheduler runs in session
+`rm_test_scheduler`, starts `rmt_...` worker sessions (15 parallel, OpenBLAS 3),
+and keeps logs and done markers in `results/queue_test`.
+
+## Maps and summary
+
+```bash
+julia --project=. Revision/RandomMasks/make_mask_loss_maps.jl
+```
+
+Writes below `results/<protocol>/plots`:
+
+- `mask_loss_map_gc/sc`: best validation MSE of every single-group mask on the
+  4 x 8 agent-window grid (SC fields split into T/w/u, Package-8 GO/GR masks
+  outlined),
+- once tests exist, `mask_test_map_gc/sc`: test mean Nusselt number in percent
+  above the dense expert on the same eight episodes (colour range from expert
+  to unactuated), and `validation_vs_test`: validation MSE versus test
+  deviation per mask,
+
+plus `results/<protocol>/scan_summary_rXX.csv` and a printed test summary
+(deviation range, masks within 1/2/5% of the expert, Spearman correlation of
+validation MSE and test Nusselt number, Package-8 GO/GR groups).

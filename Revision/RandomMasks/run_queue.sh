@@ -2,7 +2,9 @@
 # Queue scheduler for the fixed-mask scan. Normally started by launch_tmux.sh
 # inside its own tmux session.
 #
-# It keeps at most PARALLEL worker sessions (prefix "rmq_") alive. Whenever a
+# MODE train runs train_fixed_mask.jl (sessions "rmq_"), MODE test runs the
+# closed-loop test test_fixed_mask.jl on the trained masks (sessions "rmt_").
+# It keeps at most PARALLEL worker sessions alive. Whenever a
 # worker session ends, the next job of the queue is started, until all jobs
 # have been started. A job is skipped when its done marker exists (complete
 # run) or when its tmux session is already running.
@@ -17,8 +19,13 @@ omp_threads="$6"
 groupings="$7"
 project_root="$8"
 state_dir="$9"
+mode="${10:-train}"
 
-session_prefix="rmq"
+case "$mode" in
+    train) session_prefix="rmq" ;;
+    test) session_prefix="rmt" ;;
+    *) echo "Unknown mode $mode" >&2; exit 2 ;;
+esac
 poll_seconds="${RM_QUEUE_POLL_SECONDS:-30}"
 stagger_seconds="${RM_QUEUE_STAGGER_SECONDS:-15}"
 log_dir="${state_dir}/logs"
@@ -47,7 +54,7 @@ for grouping in $groupings; do
     done
 done
 
-echo "[$(timestamp)] Queue: ${#jobs[@]} jobs, protocol=${protocol}, parallel=${parallel}, updates=${updates}, replicate=${replicate}, OPENBLAS_NUM_THREADS=${openblas_threads}, OMP_NUM_THREADS=${omp_threads}"
+echo "[$(timestamp)] Queue (${mode}): ${#jobs[@]} jobs, protocol=${protocol}, parallel=${parallel}, updates=${updates}, replicate=${replicate}, OPENBLAS_NUM_THREADS=${openblas_threads}, OMP_NUM_THREADS=${omp_threads}"
 
 started=0
 skipped=0
@@ -74,8 +81,13 @@ for job in "${jobs[@]}"; do
         sleep "$poll_seconds"
     done
 
-    printf -v worker_command 'cd %q && export OPENBLAS_NUM_THREADS=%q OMP_NUM_THREADS=%q && julia --project=. Revision/RandomMasks/train_fixed_mask.jl --protocol %q --grouping %q --group %q --replicate %q --max-updates %q --done-file %q >> %q 2>&1' \
-        "$project_root" "$openblas_threads" "$omp_threads" "$protocol" "$grouping" "$index" "$replicate" "$updates" "$done_file" "$log_file"
+    if [[ "$mode" == "train" ]]; then
+        printf -v worker_command 'cd %q && export OPENBLAS_NUM_THREADS=%q OMP_NUM_THREADS=%q && julia --project=. Revision/RandomMasks/train_fixed_mask.jl --protocol %q --grouping %q --group %q --replicate %q --max-updates %q --done-file %q >> %q 2>&1' \
+            "$project_root" "$openblas_threads" "$omp_threads" "$protocol" "$grouping" "$index" "$replicate" "$updates" "$done_file" "$log_file"
+    else
+        printf -v worker_command 'cd %q && export OPENBLAS_NUM_THREADS=%q OMP_NUM_THREADS=%q && julia --project=. Revision/RandomMasks/test_fixed_mask.jl --protocol %q --grouping %q --group %q --replicate %q --done-file %q >> %q 2>&1' \
+            "$project_root" "$openblas_threads" "$omp_threads" "$protocol" "$grouping" "$index" "$replicate" "$done_file" "$log_file"
+    fi
     echo "[$(timestamp)] start ${tag} ($(( started + skipped + 1 ))/${#jobs[@]}, running before start: $(running_workers))" | tee -a "$log_file"
     if ! tmux new-session -d -s "$session" "$worker_command"; then
         echo "[$(timestamp)] ERROR: could not start tmux session ${session}" | tee -a "$log_file"
