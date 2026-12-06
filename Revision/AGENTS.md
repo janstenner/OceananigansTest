@@ -299,6 +299,19 @@ Sparse Sensing paper.
   (`rmt_` workers, `results/queue_test`). `make_mask_loss_maps.jl` then also
   draws test maps (percent above the expert, colour range expert-unactuated),
   `validation_vs_test`, and prints the test summary.
+  Ra=1e4 test results (2026-12-06, best-validation models): all 32 GC masks
+  within 0.32% of the expert, SC 62/96 within 1% and 69/96 within 5%. The
+  failures are T masks (only 6/32 within 1%; row 1 at the actuated wall
+  +36..44%, mid-height +10..24%), w at row 1 (no information, +40.4%), and u
+  at row 5 (+8..19%). No mask with validation MSE below 3.5e-3 deviates more
+  than 0.35%; 23 masks below the Package-8 threshold 0.03 are >5% worse.
+  Higher-Ra protocols (2026-12-06): `ra5e4` and `ra1e5` reuse the
+  Higher-Ra GO/GR study inputs via `HigherRaGOStudy.jl` (run file, expert,
+  shards, settings, replicate seeds, `HR_MASTER_SEED` test seeds, baselines).
+  `launch_tmux.sh --protocol "ra5e4 ra1e5"` queues both settings in one
+  scheduler; the worker limit counts all `rmq_`/`rmt_` sessions.
+  `reference_groups` reads the frozen selections (Package 8, or the sparsest
+  `higher_ra_prod_01` candidate per configuration) for the map outlines.
 - `Higher_Ra_Study/Higher_Ra_Study.md`: Implemented expert extraction, local
   distillation corpora, unactuated baselines, and GO/GR production workflow.
 

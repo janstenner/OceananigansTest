@@ -32,13 +32,13 @@ function usage(io::IO = stdout)
     Fixed-mask apprentice distillation.
 
     Usage:
-      julia --project=. Revision/RandomMasks/train_fixed_mask.jl --protocol fixed|varying
+      julia --project=. Revision/RandomMasks/train_fixed_mask.jl --protocol fixed|varying|ra5e4|ra1e5
           (--selected CONFIG | --grouping gc|sc --group INDEX [--group INDEX ...])
           [--target-mse VALUE] [--extra-fraction 0.5] [--replicate 1|2|3]
           [--max-updates N] [--evaluation-interval N] [--save-interval N]
           [--results-dir PATH] [--done-file PATH] [--overwrite]
 
-    --selected CONFIG uses the frozen Package-7/8 candidate of CONFIG (go-gc,
+    --selected CONFIG (fixed|varying only) uses the frozen Package-7/8 candidate of CONFIG (go-gc,
     go-sc, gr-gc, gr-sc, ...). Its validation MSE is the default target and its
     replicate the default seed replicate.
     Without a target the run performs exactly --max-updates updates.
@@ -134,15 +134,18 @@ function parse_options(arguments)
 end
 
 function configure_environment!(options)
-    protocol = string(options.protocol)
+    # Higher-Ra protocols use the Varying-IC corpus code with their own run file,
+    # expert, and distillation shards (as Higher_Ra_Study/GO_GR_Study does).
+    protocol = string(options.settings.distillation_protocol)
+    sources = protocol_sources(options.protocol)
     ENV["DISTILLATION_PROTOCOL"] = protocol
     ENV["DISTILLATION_AUTOLOAD_PROTOCOL"] = protocol
     ENV["DISTILLATION_SKIP_AUTOLOAD"] = "false"
     ENV["DISTILLATION_GROUP_CHANNELS"] = string(options.grouping === :gc)
     ENV["REVISION_RUN_SEED"] = string(options.seeds.apprentice_seed)
-    ENV["DISTILLATION_$(uppercase(protocol))_EXPERT_PATH"] =
-        joinpath(RM_DISTILLATION_DIRECTORY, "experts", protocol, "agent.jld2")
-    ENV["DISTILLATION_WORKER_DIRECTORY"] = joinpath(RM_DISTILLATION_DIRECTORY, "worker_results", protocol)
+    isnothing(sources.run_file) || (ENV["DISTILLATION_RUN_FILE"] = sources.run_file)
+    ENV["DISTILLATION_$(uppercase(protocol))_EXPERT_PATH"] = sources.expert
+    ENV["DISTILLATION_WORKER_DIRECTORY"] = sources.worker_directory
     ENV["DISTILLATION_ALLOW_FRESH_EXPERT"] = "false"
     ENV["REVISION_RUN_DIRECTORY"] = joinpath(options.directory, "runtime")
     ENV["DISTILLATION_OUTPUT_DIRECTORY"] = joinpath(options.directory, "apprentice_output")
@@ -261,15 +264,22 @@ function run_fixed_mask(options)
     end
     Float64(learning_rate) == options.settings.learning_rate || error("Unexpected apprentice learning rate $learning_rate.")
     EXPERT_APPRENTICE_ARCHITECTURE === :mat || error("This script trains the MAT apprentice only.")
+    Float64(Ra) == options.settings.rayleigh || error("Loaded run file has Ra=$(Ra); expected $(options.settings.rayleigh).")
 
-    train_dataset = distillation_dataset(options.protocol, :train)
-    validation_dataset = distillation_dataset(options.protocol, :validation)
+    corpus_protocol = options.settings.distillation_protocol
+    train_dataset = distillation_dataset(corpus_protocol, :train)
+    validation_dataset = distillation_dataset(corpus_protocol, :validation)
     for split in (:train, :validation)
-        coverage = distillation_coverage(options.protocol, split)
+        coverage = distillation_coverage(corpus_protocol, split)
         coverage.complete || error("Incomplete $(options.protocol)/$split corpus: $(coverage.actual) of $(coverage.expected).")
     end
     string(train_dataset[:expert_identifier]) == string(DISTILLATION_EXPERT_METADATA[:identifier]) ||
         error("Training corpus and loaded expert differ.")
+    string(validation_dataset[:expert_identifier]) == string(DISTILLATION_EXPERT_METADATA[:identifier]) ||
+        error("Validation corpus and loaded expert differ.")
+    expert_path = protocol_sources(options.protocol).expert
+    string(DISTILLATION_EXPERT_METADATA[:identifier]) == "sha256:$(RandomMasks.HigherRaGOStudy.file_sha256(expert_path))" ||
+        error("Loaded expert is not $(expert_path).")
 
     fixed_mask = build_fixed_mask(options)
     model = apprentice

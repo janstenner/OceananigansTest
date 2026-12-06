@@ -12,8 +12,9 @@ fixed GC or SC group mask. The mask never changes and no regularizer or
 proximal step is applied. Training corpus, batch size, learning rate,
 validation corpus, validation batch size, and the validation metric
 (autoregressive expert-action MSE, every 25 updates) are those of
-Package 7 (Fixed IC) and Package 8 (Varying IC). Initialization and batch order
-use the Package-7/8 seed plan of the chosen replicate.
+Package 7 (Fixed IC), Package 8 (Varying IC, Ra=1e4), or the Higher-Ra GO/GR
+study (protocols `ra5e4`, `ra1e5`). Initialization and batch order use the seed
+plan of the chosen replicate of that study.
 
 Stopping rule: with a target MSE, the run stops after
 `ceil(1.5 * U)` updates, where `U` is the first validated update with
@@ -71,7 +72,32 @@ remain. Worker logs and done markers are in `results/queue/logs` and
 `results/queue/done`. Relaunching skips masks with a done marker and masks
 whose session is still running, so failed or interrupted masks are retried
 (an interrupted mask restarts from update 0). Options: `--parallel`,
-`--updates`, `--replicate`, `--openblas-threads`, `--groupings`, `--protocol`.
+`--updates`, `--replicate`, `--openblas-threads`, `--groupings`, `--protocol`
+(one or several of `fixed varying ra5e4 ra1e5`, default `varying`).
+
+### Higher Rayleigh numbers (Ra=5e4, Ra=1e5)
+
+The protocols `ra5e4` and `ra1e5` repeat the scan with the Higher-Ra study
+inputs (`Higher_Ra_Study/GO_GR_Study/HigherRaGOStudy.jl`): its run file,
+expert, and distillation shards (`Higher_Ra_Study/Distillation_Corpuses/<ra>`),
+its batch sizes, learning rate, evaluation interval, and 100,000-update budget,
+and its replicate seed plan. Both Rayleigh numbers fit into one queue:
+
+```bash
+bash Revision/RandomMasks/launch_tmux.sh --protocol "ra5e4 ra1e5" --dry-run
+bash Revision/RandomMasks/launch_tmux.sh --protocol "ra5e4 ra1e5"
+# afterwards
+bash Revision/RandomMasks/launch_tmux.sh --test --protocol "ra5e4 ra1e5"
+julia --project=. Revision/RandomMasks/make_mask_loss_maps.jl --protocol ra5e4
+julia --project=. Revision/RandomMasks/make_mask_loss_maps.jl --protocol ra1e5
+```
+
+The jobs run protocol by protocol (first all 128 `ra5e4` masks, then all
+`ra1e5` masks). The worker limit counts all `rmq_` (or `rmt_`) sessions, so two
+schedulers of the same mode never exceed `--parallel` together. The tests use
+the Higher-Ra terminal-test episodes and seeds (`HR_MASTER_SEED + episode`) and
+the baselines in `Higher_Ra_Study/Baselines/<ra>`. The maps outline the
+sparsest validation-selected GO/GR candidate of `higher_ra_prod_01`.
 
 Plateau check after the scan:
 
@@ -113,14 +139,14 @@ and keeps logs and done markers in `results/queue_test`.
 ## Maps and summary
 
 ```bash
-julia --project=. Revision/RandomMasks/make_mask_loss_maps.jl
+julia --project=. Revision/RandomMasks/make_mask_loss_maps.jl [--protocol varying|ra5e4|ra1e5]
 ```
 
 Writes below `results/<protocol>/plots`:
 
 - `mask_loss_map_gc/sc`: best validation MSE of every single-group mask on the
-  4 x 8 agent-window grid (SC fields split into T/w/u, Package-8 GO/GR masks
-  outlined),
+  4 x 8 agent-window grid (SC fields split into T/w/u, groups of the
+  validation-selected GO/GR masks of the protocol outlined),
 - once tests exist, `mask_test_map_gc/sc`: test mean Nusselt number in percent
   above the dense expert on the same eight episodes (colour range from expert
   to unactuated), and `validation_vs_test`: validation MSE versus test
@@ -128,4 +154,5 @@ Writes below `results/<protocol>/plots`:
 
 plus `results/<protocol>/scan_summary_rXX.csv` and a printed test summary
 (deviation range, masks within 1/2/5% of the expert, Spearman correlation of
-validation MSE and test Nusselt number, Package-8 GO/GR groups).
+validation MSE and test Nusselt number, test result of each selected GO/GR
+group on its own).

@@ -4,13 +4,16 @@
 #
 # MODE train runs train_fixed_mask.jl (sessions "rmq_"), MODE test runs the
 # closed-loop test test_fixed_mask.jl on the trained masks (sessions "rmt_").
-# It keeps at most PARALLEL worker sessions alive. Whenever a
-# worker session ends, the next job of the queue is started, until all jobs
-# have been started. A job is skipped when its done marker exists (complete
-# run) or when its tmux session is already running.
+# PROTOCOLS is a space-separated list (for example "ra5e4 ra1e5"); its jobs
+# are queued one protocol after the other. It keeps at most PARALLEL worker
+# sessions alive (counted over all "rmq_"/"rmt_" sessions, so two schedulers of
+# the same mode share the limit). Whenever a worker session ends, the next job
+# of the queue is started, until all jobs have been started. A job is skipped
+# when its done marker exists (complete run) or when its tmux session is
+# already running.
 set -uo pipefail
 
-protocol="$1"
+protocols="$1"
 parallel="$2"
 updates="$3"
 replicate="$4"
@@ -47,20 +50,21 @@ running_workers() {
 timestamp() { date '+%Y-%m-%d %H:%M:%S'; }
 
 jobs=()
-for grouping in $groupings; do
-    total=$(group_total "$grouping")
-    for index in $(seq 1 "$total"); do
-        jobs+=("${grouping}:${index}")
+for protocol in $protocols; do
+    for grouping in $groupings; do
+        total=$(group_total "$grouping")
+        for index in $(seq 1 "$total"); do
+            jobs+=("${protocol}:${grouping}:${index}")
+        done
     done
 done
 
-echo "[$(timestamp)] Queue (${mode}): ${#jobs[@]} jobs, protocol=${protocol}, parallel=${parallel}, updates=${updates}, replicate=${replicate}, OPENBLAS_NUM_THREADS=${openblas_threads}, OMP_NUM_THREADS=${omp_threads}"
+echo "[$(timestamp)] Queue (${mode}): ${#jobs[@]} jobs, protocols='${protocols}', parallel=${parallel}, updates=${updates}, replicate=${replicate}, OPENBLAS_NUM_THREADS=${openblas_threads}, OMP_NUM_THREADS=${omp_threads}"
 
 started=0
 skipped=0
 for job in "${jobs[@]}"; do
-    grouping="${job%%:*}"
-    index="${job##*:}"
+    IFS=: read -r protocol grouping index <<< "$job"
     tag=$(printf '%s_%s%03d_r%02d' "$protocol" "$grouping" "$index" "$replicate")
     session="${session_prefix}_${tag}"
     done_file="${done_dir}/${tag}.done"
@@ -102,7 +106,12 @@ while (( $(running_workers) > 0 )); do
     sleep "$poll_seconds"
 done
 
-completed=$(find "$done_dir" -name "${protocol}_*_r$(printf '%02d' "$replicate").done" | wc -l)
+completed=0
+for protocol in $protocols; do
+    count=$(find "$done_dir" -name "${protocol}_*_r$(printf '%02d' "$replicate").done" | wc -l)
+    echo "[$(timestamp)] ${protocol}: ${count} done markers."
+    completed=$((completed + count))
+done
 echo "[$(timestamp)] Finished. Done markers: ${completed}/${#jobs[@]}."
 if (( completed < ${#jobs[@]} )); then
     echo "Jobs without done marker failed or were interrupted; see ${log_dir}. Relaunching retries exactly those jobs."

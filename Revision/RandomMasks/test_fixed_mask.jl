@@ -1,6 +1,8 @@
 # Closed-loop test of one trained fixed-mask apprentice on the eight held-out
 # Varying-IC test episodes (2 test bases x 2 mirrors x offsets 0/20, 200
-# control steps each). The procedure is that of the Package-8 terminal test
+# control steps each) of its protocol: varying (Ra=1e4), ra5e4, or ra1e5. The
+# Higher-Ra protocols use their own run file, expert, test bases, and the
+# evaluation seeds of Higher_Ra_Study/GO_GR_Study/analyze_configuration_worker.jl. The procedure is that of the Package-8 terminal test
 # (Package8/analyze_configuration_worker.jl: run_masked_test_episode): the
 # deterministic apprentice mean action of the masked observation is applied and
 # the full-state Nusselt number state_Nu is recorded after every step.
@@ -23,8 +25,6 @@ const RMT_PROJECT_ROOT = normpath(joinpath(@__DIR__, "..", ".."))
 const RMT_DISTILLATION_DIRECTORY = joinpath(RMT_PROJECT_ROOT, "Revision", "Expert_Apprentice_Distillation")
 const RMT_RESULTS_ROOT = joinpath(@__DIR__, "results")
 const RMT_TEST_STEPS = 200
-# Package-8 evaluation seeds: P8_MASTER_SEED + episode index.
-const RMT_EVALUATION_SEED_BASE = RandomMasks.Package8Study.P8_MASTER_SEED
 
 function parse_options(arguments)
     values = Dict{String, Any}(
@@ -37,7 +37,7 @@ function parse_options(arguments)
         values[key] = arguments[index + 1]
     end
     protocol = RandomMasks.normalize_protocol(values["protocol"])
-    protocol === :varying || error("The closed-loop mask test is implemented for Varying IC only.")
+    protocol === :fixed && error("The closed-loop mask test is implemented for the Varying-IC protocols (varying, ra5e4, ra1e5) only.")
     (isnothing(values["grouping"]) || isnothing(values["group"])) && error("--grouping and --group are required.")
     grouping = RandomMasks.normalize_grouping(values["grouping"])
     group = parse(Int, values["group"])
@@ -48,7 +48,8 @@ function parse_options(arguments)
     label = group_label(grouping, group)
     run_directory = joinpath(abspath(string(values["results_dir"])), string(protocol), label, @sprintf("r%02d", replicate))
     return (
-        protocol, grouping, group, replicate, model_choice, label, run_directory,
+        protocol, settings = PROTOCOL_SETTINGS[protocol], sources = protocol_sources(protocol),
+        grouping, group, replicate, model_choice, label, run_directory,
         test_directory = joinpath(run_directory, "test_$(model_choice)"),
         done_file = isnothing(values["done_file"]) ? nothing : abspath(string(values["done_file"])),
     )
@@ -60,6 +61,7 @@ function load_training_result(options)
         error("Training result missing in $(options.run_directory).")
     result = JLD2.load(results_path)
     result["status"] === :complete || error("Training run is not complete: $results_path")
+    result["protocol"] === options.protocol || error("Training run belongs to protocol $(result["protocol"]): $results_path")
     result["groups"] == [options.group] || error("Unexpected groups $(result["groups"]) in $results_path.")
     return (; result, mask = Float32.(result["mask"]))
 end
@@ -75,11 +77,13 @@ function load_model(options, training)
 end
 
 function configure_environment!(options, training)
-    ENV["DISTILLATION_PROTOCOL"] = string(options.protocol)
+    ENV["DISTILLATION_PROTOCOL"] = string(options.settings.distillation_protocol)
     ENV["DISTILLATION_SKIP_AUTOLOAD"] = "true"           # the test needs no distillation corpus
     ENV["DISTILLATION_GROUP_CHANNELS"] = string(options.grouping === :gc)
     ENV["DISTILLATION_ALLOW_FRESH_EXPERT"] = "false"
-    ENV["DISTILLATION_VARYING_EXPERT_PATH"] = joinpath(RMT_DISTILLATION_DIRECTORY, "experts", "varying", "agent.jld2")
+    # Higher-Ra protocols: their own run file (Ra, state corpus with the test bases) and expert.
+    isnothing(options.sources.run_file) || (ENV["DISTILLATION_RUN_FILE"] = options.sources.run_file)
+    ENV["DISTILLATION_VARYING_EXPERT_PATH"] = options.sources.expert
     ENV["REVISION_RUN_SEED"] = string(training.result["apprentice_seed"])
     ENV["REVISION_RUN_DIRECTORY"] = joinpath(options.test_directory, "runtime")
     ENV["DISTILLATION_OUTPUT_DIRECTORY"] = joinpath(options.test_directory, "apprentice_output")
@@ -88,14 +92,15 @@ end
 
 # --- Everything below runs after Expert_Apprentice.jl has been included. ---
 
-function test_cases()
+function test_cases(options)
     base_seeds = sort!(Int.(collect(keys(CORPUS[:test]))))
     length(base_seeds) == 2 || error("Expected two Varying test bases, found $(length(base_seeds)).")
     choices = vec([(split = :test, base_seed, mirror, offset)
                    for base_seed in base_seeds, mirror in (false, true), offset in (0, 20)])
+    # Seeds of the Package-8 / Higher-Ra terminal tests: master seed + episode index.
     return [merge(choice, (
         episode = index,
-        evaluation_seed = RMT_EVALUATION_SEED_BASE + index,
+        evaluation_seed = options.sources.evaluation_seed_base + index,
         case_id = "base_$(choice.base_seed)_mirror_$(choice.mirror ? 1 : 0)_offset_$(choice.offset)",
     )) for (index, choice) in enumerate(choices)]
 end
@@ -124,12 +129,13 @@ end
 function run_tests(options, training)
     string(DISTILLATION_EXPERT_METADATA[:identifier]) == string(training.result["expert_identifier"]) ||
         error("Loaded expert differs from the expert used for training this mask.")
+    Float64(Ra) == options.settings.rayleigh || error("Loaded run file has Ra=$(Ra); expected $(options.settings.rayleigh).")
     loaded = load_model(options, training)
     model = loaded.model
     model_update = loaded.update
     Flux.testmode!(model)
     length(training.mask) == size(env.state, 1) || error("Mask has the wrong length.")
-    cases = test_cases()
+    cases = test_cases(options)
     episode_directory = joinpath(options.test_directory, "episodes")
     mkpath(episode_directory)
     started = time()

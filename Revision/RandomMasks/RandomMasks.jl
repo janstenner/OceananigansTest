@@ -11,10 +11,18 @@ using Printf
 
 include(joinpath(@__DIR__, "..", "Package7", "Package7Study.jl"))
 include(joinpath(@__DIR__, "..", "Package8", "Package8Study.jl"))
+include(joinpath(@__DIR__, "..", "Higher_Ra_Study", "GO_GR_Study", "HigherRaGOStudy.jl"))
 
 export PROTOCOL_SETTINGS, CHANNEL_NAMES, WINDOW_SIZE, WINDOW_CENTER, AGENT_DELTA,
        VERTICAL_SENSORS, group_count, group_coordinates, group_index, group_local_indices,
-       group_label, seed_plan, selected_candidate, atomic_save
+       group_label, seed_plan, selected_candidate, reference_groups, protocol_sources, atomic_save
+
+const PROJECT_ROOT = normpath(joinpath(@__DIR__, "..", ".."))
+const DISTILLATION_DIRECTORY = joinpath(PROJECT_ROOT, "Revision", "Expert_Apprentice_Distillation")
+# Production experiment of the Higher-Ra GO/GR study whose frozen selections are
+# shown as references in the maps.
+const HIGHER_RA_EXPERIMENT_ID = "higher_ra_prod_01"
+const REFERENCE_CONFIGURATIONS = ("go-gc", "gr-gc", "go-sc", "gr-sc")
 
 const CHANNEL_NAMES = ("temperature", "vertical_velocity", "horizontal_velocity")
 const WINDOW_SIZE = 15
@@ -22,8 +30,25 @@ const WINDOW_CENTER = 8
 const AGENT_DELTA = 4
 const VERTICAL_SENSORS = 8
 
-# Settings of the regularized Package-7/8 runs that the fixed-mask runs mirror.
-# `max_updates` is only a safety cap equal to the regularized budget.
+# Settings of the regularized runs that the fixed-mask runs mirror: Package 7
+# (Fixed IC), Package 8 (Varying IC, Ra=1e4), and the Higher-Ra GO/GR study
+# (Varying IC, Ra=5e4 and Ra=1e5). `max_updates` is the regularized budget.
+# `distillation_protocol` is the corpus protocol of Expert_Apprentice.jl.
+function higher_ra_settings(tag::Symbol)
+    source = HigherRaGOStudy.study(tag)
+    return (
+        batch_size = HigherRaGOStudy.HR_BATCH_SIZE,
+        validation_batch_size = HigherRaGOStudy.HR_VALIDATION_BATCH_SIZE,
+        learning_rate = HigherRaGOStudy.HR_LEARNING_RATE,
+        evaluation_interval = HigherRaGOStudy.HR_EVALUATION_INTERVAL,
+        max_updates = HigherRaGOStudy.HR_UPDATES,
+        selection_root = joinpath(HigherRaGOStudy.DEFAULT_RESULTS_ROOT, string(tag), HIGHER_RA_EXPERIMENT_ID),
+        experiment = :higher_ra_go_gr_comparison,
+        distillation_protocol = :varying,
+        rayleigh = source.rayleigh,
+    )
+end
+
 const PROTOCOL_SETTINGS = Dict(
     :fixed => (
         batch_size = Package7Study.P7_BATCH_SIZE,
@@ -33,6 +58,8 @@ const PROTOCOL_SETTINGS = Dict(
         max_updates = Package7Study.P7_UPDATES,
         selection_root = joinpath(@__DIR__, "..", "Package7", "results", "260830_173924"),
         experiment = :package7_fixed_regularizer_comparison,
+        distillation_protocol = :fixed,
+        rayleigh = 1.0e4,
     ),
     :varying => (
         batch_size = Package8Study.P8_BATCH_SIZE,
@@ -42,13 +69,49 @@ const PROTOCOL_SETTINGS = Dict(
         max_updates = Package8Study.P8_UPDATES,
         selection_root = joinpath(@__DIR__, "..", "Package8", "results", "260830_231109"),
         experiment = :package8_varying_regularizer_comparison,
+        distillation_protocol = :varying,
+        rayleigh = 1.0e4,
     ),
+    :ra5e4 => higher_ra_settings(:ra5e4),
+    :ra1e5 => higher_ra_settings(:ra1e5),
 )
+
+is_higher_ra(protocol) = normalize_protocol(protocol) in (:ra5e4, :ra1e5)
 
 function normalize_protocol(value)::Symbol
     protocol = Symbol(lowercase(strip(string(value))))
-    haskey(PROTOCOL_SETTINGS, protocol) || throw(ArgumentError("Protocol must be fixed or varying, got '$value'."))
+    haskey(PROTOCOL_SETTINGS, protocol) || throw(ArgumentError(
+        "Protocol must be fixed, varying, ra5e4, or ra1e5, got '$value'.",
+    ))
     return protocol
+end
+
+# Files a worker needs: run file (nothing = default Ra=1e4 run file), expert
+# checkpoint, distillation worker directory, terminal-test baselines, and the
+# seed base of the eight terminal-test episodes (seed base + episode index, as
+# in the Package-8 and Higher-Ra terminal tests).
+function protocol_sources(protocol)
+    p = normalize_protocol(protocol)
+    if is_higher_ra(p)
+        source = HigherRaGOStudy.study(p)
+        return (
+            run_file = source.run_file,
+            expert = source.expert,
+            worker_directory = joinpath(source.distillation_root, "varying"),
+            expert_baseline = source.expert_baseline,
+            unactuated_baseline = source.unactuated_baseline,
+            evaluation_seed_base = HigherRaGOStudy.HR_MASTER_SEED,
+        )
+    end
+    name = string(p)
+    return (
+        run_file = nothing,
+        expert = joinpath(DISTILLATION_DIRECTORY, "experts", name, "agent.jld2"),
+        worker_directory = joinpath(DISTILLATION_DIRECTORY, "worker_results", name),
+        expert_baseline = joinpath(PROJECT_ROOT, "Revision", "Baselines", "results", name, "expert.jld2"),
+        unactuated_baseline = joinpath(PROJECT_ROOT, "Revision", "Baselines", "results", name, "unactuated.jld2"),
+        evaluation_seed_base = Package8Study.P8_MASTER_SEED,
+    )
 end
 
 function normalize_grouping(value)::Symbol
@@ -57,10 +120,14 @@ function normalize_grouping(value)::Symbol
     return grouping
 end
 
-# Same apprentice-initialization and batch-order seeds as the Package-7/8 replicates.
+# Same apprentice-initialization and batch-order seeds as the regularized
+# replicates (Package 7, Package 8, or Higher-Ra GO/GR study).
 function seed_plan(protocol, replicate::Integer)
-    return normalize_protocol(protocol) === :fixed ?
-        Package7Study.seed_plan(replicate) : Package8Study.seed_plan(replicate)
+    p = normalize_protocol(protocol)
+    p === :fixed && return Package7Study.seed_plan(replicate)
+    p === :varying && return Package8Study.seed_plan(replicate)
+    plan = HigherRaGOStudy.seed_plan(replicate)
+    return (; replicate = plan.replicate, apprentice_seed = plan.apprentice_seed, batch_seed = plan.batch_seed)
 end
 
 group_count(grouping) = normalize_grouping(grouping) === :gc ?
@@ -113,6 +180,7 @@ end
 # (for example "go-gc"). Only validation information is used: the returned
 # target is the candidate's validation MSE.
 function selected_candidate(protocol, configuration::AbstractString)
+    is_higher_ra(protocol) && error("--selected is implemented for the Package-7/8 protocols only.")
     settings = PROTOCOL_SETTINGS[normalize_protocol(protocol)]
     path = abspath(joinpath(settings.selection_root, configuration, "analysis", "selected_test_candidate.jld2"))
     isfile(path) || error("Frozen selection is missing: $path")
@@ -136,6 +204,39 @@ function selected_candidate(protocol, configuration::AbstractString)
         regularization_strength = Float64(candidate[:regularization_strength]),
         candidate_id = string(candidate[:candidate_id]),
     )
+end
+
+# Groups of the validation-selected GO/GR masks, for orientation in the maps:
+# Dict((grouping, group index) => ["GO", ...]). Package 7/8 use the frozen
+# selection of each configuration; the Higher-Ra study freezes up to three
+# candidates per configuration, of which the sparsest one is used.
+function reference_groups(protocol)
+    p = normalize_protocol(protocol)
+    references = Dict{Tuple{Symbol, Int}, Vector{String}}()
+    for configuration in REFERENCE_CONFIGURATIONS
+        method = uppercase(first(split(configuration, "-")))
+        grouping = endswith(configuration, "-gc") ? :gc : :sc
+        groups = try
+            if is_higher_ra(p)
+                path = joinpath(PROTOCOL_SETTINGS[p].selection_root, configuration, "analysis", "selected_test_candidates.jld2")
+                selection = JLD2.load(path)
+                Bool(selection["frozen_before_test"]) && !Bool(selection["selection_uses_test_data"]) ||
+                    error("Selection in $path is not a validation-only frozen selection.")
+                candidates = [entry[:candidate] for entry in selection["candidates"]]
+                sparsest = candidates[argmin([Int(candidate[:active_inputs]) for candidate in candidates])]
+                findall(Bool.(collect(sparsest[:group_mask])))
+            else
+                selected_candidate(p, configuration).groups
+            end
+        catch exception
+            @warn "No reference selection for $p $configuration." exception
+            Int[]
+        end
+        for group in groups
+            push!(get!(references, (grouping, group), String[]), method)
+        end
+    end
+    return references
 end
 
 function atomic_save(path::AbstractString; entries...)

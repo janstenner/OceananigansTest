@@ -11,9 +11,14 @@
 #
 # Validation maps (always): best validation MSE within 100,000 updates.
 # Test maps (once closed-loop tests exist, test_fixed_mask.jl): mean full-state
-# Nusselt number on the eight Varying test episodes, as percent above the dense
-# expert on the same episodes (Baselines/results/varying). Missing tests stay
-# empty. A scatter plot relates validation MSE and test deviation.
+# Nusselt number on the eight test episodes of the protocol, as percent above
+# the dense expert on the same episodes (Baselines/results/varying for Ra=1e4,
+# Higher_Ra_Study/Baselines/<ra> for ra5e4/ra1e5). Missing tests stay empty. A
+# scatter plot relates validation MSE and test deviation.
+#
+# Protocols: varying (Ra=1e4), ra5e4, ra1e5. The validation-selected GO/GR
+# masks of the protocol (Package 8, or the sparsest frozen Higher-Ra candidate)
+# are outlined for orientation.
 #
 # Outputs below results/<protocol>/plots: mask_loss_map_gc/sc,
 # mask_test_map_gc/sc, validation_vs_test (.png/.pdf/.html), and
@@ -26,7 +31,8 @@ using Statistics
 include(joinpath(@__DIR__, "RandomMasks.jl"))
 using .RandomMasks
 
-const BASELINE_DIRECTORY = joinpath(@__DIR__, "..", "Baselines", "results")
+const RAYLEIGH_LABEL = Dict("fixed" => "Fixed IC, Ra=1e4", "varying" => "Varying IC, Ra=1e4",
+                            "ra5e4" => "Varying IC, Ra=5e4", "ra1e5" => "Varying IC, Ra=1e5")
 
 function parse_arguments(arguments)
     values = Dict("protocol" => "varying", "replicate" => "1")
@@ -35,7 +41,8 @@ function parse_arguments(arguments)
         haskey(values, key) && index < length(arguments) || error("Invalid argument $(arguments[index]).")
         values[key] = arguments[index + 1]
     end
-    return (protocol = values["protocol"], replicate = parse(Int, values["replicate"]))
+    protocol = string(RandomMasks.normalize_protocol(values["protocol"]))
+    return (; protocol, replicate = parse(Int, values["replicate"]))
 end
 
 # Spatial left-to-right order of the phases inside the actuator segment.
@@ -44,14 +51,13 @@ end
 const PHASE_ORDER = (2, 3, 0, 1)
 const PHASE_OFFSET = Dict(2 => -2, 3 => -1, 0 => 0, 1 => 1)
 const CHANNEL_SHORT = ("T", "w", "u")
-# Validation-selected Package-8 masks (Varying IC), for orientation only.
-const REFERENCES = Dict(
-    (:gc, 15) => "GO", (:gc, 20) => "GR",
-    (:sc, 23) => "GR", (:sc, 44) => "GO", (:sc, 60) => "GO",
-)
+# Groups of the validation-selected GO/GR masks of the protocol, for orientation
+# only: (grouping, index) => "GO", "GR", or "GO/GR". Set in main().
+const REFERENCES = Dict{Tuple{Symbol, Int}, String}()
 
 function load_baseline(protocol, controller)
-    data = JLD2.load(joinpath(BASELINE_DIRECTORY, protocol, "$controller.jld2"))
+    sources = protocol_sources(protocol)
+    data = JLD2.load(controller == "expert" ? sources.expert_baseline : sources.unactuated_baseline)
     data["status"] == "complete" || data["status"] === :complete || error("Incomplete $controller baseline.")
     episodes = data["episodes"]
     return (
@@ -116,16 +122,24 @@ end
 
 short(value) = replace(@sprintf("%.1e", value), "e-0" => "e-", "e+0" => "e")
 
-const VALIDATION_METRIC = (
-    stem = "mask_loss_map",
-    value = r -> log10(r.best_mse),
-    text = r -> short(r.best_mse),
-    zrange = (log10(2e-4), log10(0.2)),
-    colorbar = attr(title = attr(text = "Best validation MSE", side = "right"),
-                    tickvals = collect(-4:0), ticktext = ["10⁻⁴", "10⁻³", "10⁻²", "10⁻¹", "10⁰"],
-                    len = 0.9, thickness = 18),
-    title_suffix = "best validation MSE",
-)
+# Colour range: at least 2e-4 to 0.2 (the Ra=1e4 scan), widened to the data.
+function validation_metric(rows)
+    low = min(log10(2e-4), floor(2 * log10(minimum(r.best_mse for r in rows))) / 2)
+    high = max(log10(0.2), ceil(2 * log10(maximum(r.best_mse for r in rows))) / 2)
+    decades = ceil(Int, low):floor(Int, high)
+    superscript = Dict(zip("-0123456789", "⁻⁰¹²³⁴⁵⁶⁷⁸⁹"))
+    return (
+        stem = "mask_loss_map",
+        value = r -> log10(r.best_mse),
+        text = r -> short(r.best_mse),
+        zrange = (low, high),
+        colorbar = attr(title = attr(text = "Best validation MSE", side = "right"),
+                        tickvals = collect(decades),
+                        ticktext = ["10" * map(c -> superscript[c], string(d)) for d in decades],
+                        len = 0.9, thickness = 18),
+        title_suffix = "best validation MSE",
+    )
+end
 
 test_metric(unactuated_percent) = (
     stem = "mask_test_map",
@@ -137,7 +151,7 @@ test_metric(unactuated_percent) = (
     title_suffix = "closed-loop test, mean Nu relative to the expert",
 )
 
-function map_figure(rows, grouping, metric)
+function map_figure(rows, grouping, metric, setting)
     selected = filter(r -> r.grouping === grouping, rows)
     channels = grouping === :gc ? 1 : 3
     slots = channels + (grouping === :gc ? 0 : 1)          # one empty slot separates SC fields
@@ -181,7 +195,8 @@ function map_figure(rows, grouping, metric)
                                showarrow = false, font = attr(size = 13)))
         end
     end
-    title = (grouping === :gc ? "GC (36 global inputs per mask): " : "SC (12 global inputs per mask): ") * metric.title_suffix
+    title = (grouping === :gc ? "GC (36 global inputs per mask): " : "SC (12 global inputs per mask): ") *
+            metric.title_suffix * " — " * setting
     layout = Layout(
         title = attr(text = title, font = attr(size = 16)),
         width = grouping === :gc ? 760 : 1250, height = 760,
@@ -195,7 +210,7 @@ function map_figure(rows, grouping, metric)
     return plot(heat, layout)
 end
 
-function scatter_figure(rows, unactuated_percent)
+function scatter_figure(rows, unactuated_percent, setting)
     tested = filter(r -> !isnan(r.test_nusselt), rows)
     traces = AbstractTrace[]
     groups = (("GC", r -> r.grouping === :gc, "#555555"), ("SC: T", r -> r.channel == 1, "#277DA1"),
@@ -212,13 +227,13 @@ function scatter_figure(rows, unactuated_percent)
     references = filter(r -> haskey(REFERENCES, (r.grouping, r.index)), tested)
     push!(traces, scatter(
         x = [r.best_mse for r in references], y = [r.test_deviation_percent for r in references],
-        mode = "markers+text", name = "Package-8 GO/GR group",
+        mode = "markers+text", name = "Group of a selected GO/GR mask",
         text = [REFERENCES[(r.grouping, r.index)] * "-" * uppercase(string(r.grouping)) for r in references],
         textposition = "top center", marker = attr(symbol = "star", size = 16, color = "#d4145a",
         line = attr(color = "white", width = 1)),
     ))
     layout = Layout(
-        title = "Validation MSE versus closed-loop test performance ($(length(tested)) masks)",
+        title = "Validation MSE versus closed-loop test performance ($(length(tested)) masks, $setting)",
         width = 1000, height = 650, template = "plotly_white",
         xaxis = attr(title = "Best validation MSE", type = "log", exponentformat = "power"),
         yaxis = attr(title = "Test mean Nu above expert (%)"),
@@ -255,13 +270,18 @@ function print_test_summary(rows, expert, unactuated)
             cor(ranks([r.best_mse for r in subset]), ranks([r.test_nusselt for r in subset])))
     end
     for r in filter(r -> haskey(REFERENCES, (r.grouping, r.index)), tested)
-        @printf("Package-8 %s-%s group %d: test %+.2f%%\n", REFERENCES[(r.grouping, r.index)], uppercase(string(r.grouping)),
+        @printf("Selected %s-%s mask, group %d alone: test %+.2f%%\n", REFERENCES[(r.grouping, r.index)], uppercase(string(r.grouping)),
             r.index, r.test_deviation_percent)
     end
 end
 
 function main()
     options = parse_arguments(ARGS)
+    setting = RAYLEIGH_LABEL[options.protocol]
+    empty!(REFERENCES)
+    for (key, methods) in reference_groups(options.protocol)
+        REFERENCES[key] = join(sort(unique(methods)), "/")
+    end
     root = joinpath(@__DIR__, "results", options.protocol)
     expert = load_baseline(options.protocol, "expert")
     unactuated = load_baseline(options.protocol, "unactuated")
@@ -270,16 +290,17 @@ function main()
     output = joinpath(root, "plots")
     mkpath(output)
     write_summary(rows, joinpath(root, @sprintf("scan_summary_r%02d.csv", options.replicate)))
+    validation = validation_metric(rows)
     for (grouping, width) in ((:gc, 760), (:sc, 1250))
-        save_figure(map_figure(rows, grouping, VALIDATION_METRIC),
-            joinpath(output, "$(VALIDATION_METRIC.stem)_$(grouping)"), width, 760)
+        save_figure(map_figure(rows, grouping, validation, setting),
+            joinpath(output, "$(validation.stem)_$(grouping)"), width, 760)
     end
     if any(r -> !isnan(r.test_nusselt), rows)
         metric = test_metric(unactuated_percent)
         for (grouping, width) in ((:gc, 760), (:sc, 1250))
-            save_figure(map_figure(rows, grouping, metric), joinpath(output, "$(metric.stem)_$(grouping)"), width, 760)
+            save_figure(map_figure(rows, grouping, metric, setting), joinpath(output, "$(metric.stem)_$(grouping)"), width, 760)
         end
-        save_figure(scatter_figure(rows, unactuated_percent), joinpath(output, "validation_vs_test"), 1000, 650)
+        save_figure(scatter_figure(rows, unactuated_percent, setting), joinpath(output, "validation_vs_test"), 1000, 650)
     end
     print_test_summary(rows, expert, unactuated)
     println("Wrote maps to $output")
