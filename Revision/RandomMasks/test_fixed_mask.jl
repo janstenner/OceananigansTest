@@ -29,7 +29,7 @@ const RMT_TEST_STEPS = 200
 function parse_options(arguments)
     values = Dict{String, Any}(
         "protocol" => "varying", "grouping" => nothing, "group" => nothing, "replicate" => "1",
-        "model" => "best", "results_dir" => RMT_RESULTS_ROOT, "done_file" => nothing,
+        "model" => "best", "results_dir" => RMT_RESULTS_ROOT, "done_file" => nothing, "architecture" => "mat",
     )
     for index in 1:2:length(arguments)
         key = replace(arguments[index], r"^--" => "", "-" => "_")
@@ -46,9 +46,11 @@ function parse_options(arguments)
     model_choice = Symbol(values["model"])
     model_choice in (:best, :final) || error("--model must be best or final.")
     label = group_label(grouping, group)
-    run_directory = joinpath(abspath(string(values["results_dir"])), string(protocol), label, @sprintf("r%02d", replicate))
+    architecture = normalize_architecture(values["architecture"])
+    run_directory = joinpath(abspath(string(values["results_dir"])), results_subdirectory(protocol, architecture),
+                             label, @sprintf("r%02d", replicate))
     return (
-        protocol, settings = PROTOCOL_SETTINGS[protocol], sources = protocol_sources(protocol),
+        protocol, architecture, settings = PROTOCOL_SETTINGS[protocol], sources = protocol_sources(protocol),
         grouping, group, replicate, model_choice, label, run_directory,
         test_directory = joinpath(run_directory, "test_$(model_choice)"),
         done_file = isnothing(values["done_file"]) ? nothing : abspath(string(values["done_file"])),
@@ -62,6 +64,8 @@ function load_training_result(options)
     result = JLD2.load(results_path)
     result["status"] === :complete || error("Training run is not complete: $results_path")
     result["protocol"] === options.protocol || error("Training run belongs to protocol $(result["protocol"]): $results_path")
+    Symbol(get(result, "architecture", :mat)) === options.architecture ||
+        error("Training run uses architecture $(get(result, "architecture", :mat)): $results_path")
     result["groups"] == [options.group] || error("Unexpected groups $(result["groups"]) in $results_path.")
     return (; result, mask = Float32.(result["mask"]))
 end
@@ -78,6 +82,7 @@ end
 
 function configure_environment!(options, training)
     ENV["DISTILLATION_PROTOCOL"] = string(options.settings.distillation_protocol)
+    ENV["DISTILLATION_APPRENTICE_ARCHITECTURE"] = architecture_environment(options.architecture)
     ENV["DISTILLATION_SKIP_AUTOLOAD"] = "true"           # the test needs no distillation corpus
     ENV["DISTILLATION_GROUP_CHANNELS"] = string(options.grouping === :gc)
     ENV["DISTILLATION_ALLOW_FRESH_EXPERT"] = "false"
@@ -155,6 +160,7 @@ function run_tests(options, training)
     mean_nusselt = mean(episode.mean_state_nusselt for episode in episodes)
     atomic_save(joinpath(options.test_directory, "test_results.jld2");
         status = :complete, completed_at = string(Dates.now()), protocol = options.protocol,
+        architecture = options.architecture,
         grouping = options.grouping, group = options.group, label = options.label, replicate = options.replicate,
         model_choice = options.model_choice, model_update,
         best_validation_mse = training.result["best_validation_mse"],
@@ -180,7 +186,7 @@ if abspath(PROGRAM_FILE) == abspath(@__FILE__)
     else
         training = load_training_result(options)
         configure_environment!(options, training)
-        println("Closed-loop test: $(options.label) r$(lpad(options.replicate, 2, '0')), $(options.model_choice) model")
+        println("Closed-loop test: $(options.label) r$(lpad(options.replicate, 2, '0')), $(options.architecture) apprentice, $(options.model_choice) model")
         include(joinpath(RMT_DISTILLATION_DIRECTORY, "Expert_Apprentice.jl"))
         try
             Base.invokelatest(PlotlyJS.PlotlyKaleido.kill_kaleido)

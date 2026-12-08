@@ -15,14 +15,39 @@ include(joinpath(@__DIR__, "..", "Higher_Ra_Study", "GO_GR_Study", "HigherRaGOSt
 
 export PROTOCOL_SETTINGS, CHANNEL_NAMES, WINDOW_SIZE, WINDOW_CENTER, AGENT_DELTA,
        VERTICAL_SENSORS, group_count, group_coordinates, group_index, group_local_indices,
-       group_label, seed_plan, selected_candidate, reference_groups, protocol_sources, atomic_save
+       group_label, seed_plan, selected_candidate, reference_groups, protocol_sources,
+       normalize_architecture, results_subdirectory, architecture_environment, atomic_save
 
 const PROJECT_ROOT = normpath(joinpath(@__DIR__, "..", ".."))
 const DISTILLATION_DIRECTORY = joinpath(PROJECT_ROOT, "Revision", "Expert_Apprentice_Distillation")
 # Production experiment of the Higher-Ra GO/GR study whose frozen selections are
 # shown as references in the maps.
 const HIGHER_RA_EXPERIMENT_ID = "higher_ra_prod_01"
+# Dense-apprentice (Simple-NNA) study whose frozen selections are the references
+# of the IPPO-style apprentice scan.
+const SIMPLE_NNA_SELECTION_ROOT = joinpath(PROJECT_ROOT, "Revision", "Simple_NNA_Study", "results", "260908_164659")
 const REFERENCE_CONFIGURATIONS = ("go-gc", "gr-gc", "go-sc", "gr-sc")
+
+# Apprentice architectures. :mat is the MAT apprentice of Packages 7/8 and the
+# Higher-Ra study. :ippo is the parameter-sharing dense apprentice with the
+# Varying-IC IPPO actor layout of the Simple-NNA (dense-apprentice) study,
+# parameter-matched to the MAT actor (Expert_Apprentice.jl, `simple_nna`).
+function normalize_architecture(value)::Symbol
+    architecture = Symbol(lowercase(strip(string(value))))
+    architecture === :simple_nna && return :ippo
+    architecture in (:mat, :ippo) || throw(ArgumentError("Architecture must be mat or ippo, got '$value'."))
+    return architecture
+end
+
+# Value of DISTILLATION_APPRENTICE_ARCHITECTURE for Expert_Apprentice.jl.
+architecture_environment(architecture) = normalize_architecture(architecture) === :mat ? "mat" : "simple_nna"
+
+# results/<subdirectory>: the protocol name for MAT, "<protocol>_ippo" otherwise,
+# so MAT results keep their original location.
+function results_subdirectory(protocol, architecture = :mat)
+    p = string(normalize_protocol(protocol))
+    return normalize_architecture(architecture) === :mat ? p : p * "_ippo"
+end
 
 const CHANNEL_NAMES = ("temperature", "vertical_velocity", "horizontal_velocity")
 const WINDOW_SIZE = 15
@@ -208,23 +233,35 @@ end
 
 # Groups of the validation-selected GO/GR masks, for orientation in the maps:
 # Dict((grouping, group index) => ["GO", ...]). Package 7/8 use the frozen
-# selection of each configuration; the Higher-Ra study freezes up to three
-# candidates per configuration, of which the sparsest one is used.
-function reference_groups(protocol)
+# selection of each configuration; the Higher-Ra and Simple-NNA studies freeze
+# one or several candidates per configuration, of which the sparsest one (the
+# standard validation-selected candidate) is used. For the IPPO-style dense
+# apprentice the references come from the Simple-NNA (dense-apprentice) study.
+function sparsest_frozen_groups(analysis_directory)
+    plural = joinpath(analysis_directory, "selected_test_candidates.jld2")
+    path = isfile(plural) ? plural : joinpath(analysis_directory, "selected_test_candidate.jld2")
+    selection = JLD2.load(path)
+    Bool(selection["frozen_before_test"]) && !Bool(get(selection, "selection_uses_test_data", false)) ||
+        error("Selection in $path is not a validation-only frozen selection.")
+    candidates = haskey(selection, "candidates") ?
+        [entry[:candidate] for entry in selection["candidates"]] : [selection["candidate"]]
+    sparsest = candidates[argmin([Int(candidate[:active_inputs]) for candidate in candidates])]
+    return findall(Bool.(collect(sparsest[:group_mask])))
+end
+
+function reference_groups(protocol, architecture = :mat)
     p = normalize_protocol(protocol)
+    a = normalize_architecture(architecture)
     references = Dict{Tuple{Symbol, Int}, Vector{String}}()
     for configuration in REFERENCE_CONFIGURATIONS
         method = uppercase(first(split(configuration, "-")))
         grouping = endswith(configuration, "-gc") ? :gc : :sc
         groups = try
-            if is_higher_ra(p)
-                path = joinpath(PROTOCOL_SETTINGS[p].selection_root, configuration, "analysis", "selected_test_candidates.jld2")
-                selection = JLD2.load(path)
-                Bool(selection["frozen_before_test"]) && !Bool(selection["selection_uses_test_data"]) ||
-                    error("Selection in $path is not a validation-only frozen selection.")
-                candidates = [entry[:candidate] for entry in selection["candidates"]]
-                sparsest = candidates[argmin([Int(candidate[:active_inputs]) for candidate in candidates])]
-                findall(Bool.(collect(sparsest[:group_mask])))
+            if a === :ippo
+                p === :varying || error("Dense-apprentice references exist for Varying IC, Ra=1e4 only.")
+                sparsest_frozen_groups(joinpath(SIMPLE_NNA_SELECTION_ROOT, configuration, "analysis"))
+            elseif is_higher_ra(p)
+                sparsest_frozen_groups(joinpath(PROTOCOL_SETTINGS[p].selection_root, configuration, "analysis"))
             else
                 selected_candidate(p, configuration).groups
             end

@@ -7,6 +7,7 @@
 #   bash Revision/RandomMasks/launch_tmux.sh --protocol "ra5e4 ra1e5"     # both Higher-Ra settings in one queue
 #   bash Revision/RandomMasks/launch_tmux.sh --dry-run                    # print the plan only
 #   bash Revision/RandomMasks/launch_tmux.sh --test                       # closed-loop tests of the trained masks
+#   bash Revision/RandomMasks/launch_tmux.sh --architecture ippo          # dense IPPO-style apprentice, Ra=1e4
 #
 # Every job trains one single-group mask for exactly --updates updates (no
 # target MSE, no early stopping). Relaunching skips jobs with a done marker,
@@ -30,6 +31,7 @@ groupings="gc sc"
 scheduler_session="rm_scheduler"
 dry_run=false
 mode="train"
+architecture="mat"
 
 usage() {
     cat <<USAGE
@@ -41,7 +43,8 @@ Usage: bash Revision/RandomMasks/launch_tmux.sh [options]
   --openblas-threads N       default: ${openblas_threads}
   --omp-threads N            default: ${omp_threads}
   --groupings "gc sc"        default: "${groupings}"
-  --test                     run the closed-loop tests instead of training
+  --architecture mat|ippo    apprentice: MAT or parameter-matched dense IPPO-style network, default: ${architecture}
+  --test                    run the closed-loop tests instead of training
   --dry-run                  print the plan without starting anything
 USAGE
 }
@@ -55,6 +58,7 @@ while (($# > 0)); do
         --openblas-threads) openblas_threads="$2"; shift 2 ;;
         --omp-threads) omp_threads="$2"; shift 2 ;;
         --groupings) groupings="$2"; shift 2 ;;
+        --architecture) architecture="$2"; shift 2 ;;
         --test) mode="test"; shift ;;
         --dry-run) dry_run=true; shift ;;
         --help|-h) usage; exit 0 ;;
@@ -63,6 +67,11 @@ while (($# > 0)); do
 done
 
 [[ -n "${protocols// /}" ]] || { echo "No protocol given." >&2; exit 2; }
+case "$architecture" in
+    mat) architecture_suffix="" ;;
+    ippo) architecture_suffix="_ippo" ;;
+    *) echo "Invalid architecture $architecture (mat or ippo)." >&2; exit 2 ;;
+esac
 for protocol in $protocols; do
     case "$protocol" in
         fixed|varying|ra5e4|ra1e5) ;;
@@ -94,7 +103,7 @@ protocol_count=$(wc -w <<< "$protocols")
 job_count=$((masks_per_protocol * protocol_count))
 
 echo "Fixed-mask scan (${mode})"
-echo "  protocols='${protocols}' groupings='${groupings}' jobs=${job_count} (${masks_per_protocol} per protocol)"
+echo "  protocols='${protocols}' architecture=${architecture} groupings='${groupings}' jobs=${job_count} (${masks_per_protocol} per protocol)"
 if [[ "$mode" == "train" ]]; then
     echo "  updates=${updates} (exact) replicate=${replicate} parallel=${parallel}"
 else
@@ -102,8 +111,12 @@ else
 fi
 echo "  OPENBLAS_NUM_THREADS=${openblas_threads} OMP_NUM_THREADS=${omp_threads}"
 echo "  logs/done markers: ${state_dir}"
-echo "  scheduler session: ${scheduler_session}; worker sessions: ${worker_prefix}_<protocol>_<grouping><index>_r$(printf '%02d' "$replicate")"
-existing=$(find "${state_dir}/done" -name "*_r$(printf '%02d' "$replicate").done" 2>/dev/null | grep -cE "/($(tr ' ' '|' <<< "${protocols}" | sed 's/^|//;s/|$//'))_" || true)
+echo "  scheduler session: ${scheduler_session}; worker sessions: ${worker_prefix}_<protocol>${architecture_suffix}_<grouping><index>_r$(printf '%02d' "$replicate")"
+existing=0
+for protocol in $protocols; do
+    count=$(find "${state_dir}/done" -name "${protocol}${architecture_suffix}_[gs]c[0-9]*_r$(printf '%02d' "$replicate").done" 2>/dev/null | wc -l)
+    existing=$((existing + count))
+done
 echo "  already complete (skipped): ${existing}"
 
 if [[ "$dry_run" == true ]]; then
@@ -119,8 +132,8 @@ fi
 
 mkdir -p "${state_dir}/logs"
 scheduler_log="${state_dir}/logs/scheduler_$(date '+%Y%m%dT%H%M%S').log"
-printf -v scheduler_command 'bash %q %q %q %q %q %q %q %q %q %q %q 2>&1 | tee -a %q' \
+printf -v scheduler_command 'bash %q %q %q %q %q %q %q %q %q %q %q %q 2>&1 | tee -a %q' \
     "${script_dir}/run_queue.sh" "$protocols" "$parallel" "$updates" "$replicate" \
-    "$openblas_threads" "$omp_threads" "$groupings" "$project_root" "$state_dir" "$mode" "$scheduler_log"
+    "$openblas_threads" "$omp_threads" "$groupings" "$project_root" "$state_dir" "$mode" "$architecture" "$scheduler_log"
 tmux new-session -d -s "$scheduler_session" "$scheduler_command"
 echo "Started. Follow with: tmux attach -t ${scheduler_session}   (log: ${scheduler_log})"

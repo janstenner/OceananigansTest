@@ -1,9 +1,14 @@
-# Distills one MAT apprentice from the dense expert with a fixed input mask.
+# Distills one apprentice from the dense MAT expert with a fixed input mask.
 #
 # The mask consists of overlap-consistent GC or SC groups and stays fixed for
 # the whole run. No regularizer and no proximal step are used. The training
 # data, batch size, learning rate, validation corpus, and validation metric
 # (autoregressive expert-action MSE) are those of the Package-7/8 runs.
+# --architecture mat (default) trains the MAT apprentice; --architecture ippo
+# trains the parameter-matched, parameter-sharing dense apprentice with the
+# IPPO actor layout of the Simple-NNA (dense-apprentice) study, with the same
+# seeds, data, and budget. Its validation MSE is the plain per-agent MSE
+# (no autoregression), exactly as in that study.
 #
 # Stopping rule: if a target validation MSE is given, training stops after
 # ceil((1 + extra_fraction) * U) updates, where U is the first validated update
@@ -36,7 +41,7 @@ function usage(io::IO = stdout)
           (--selected CONFIG | --grouping gc|sc --group INDEX [--group INDEX ...])
           [--target-mse VALUE] [--extra-fraction 0.5] [--replicate 1|2|3]
           [--max-updates N] [--evaluation-interval N] [--save-interval N]
-          [--results-dir PATH] [--done-file PATH] [--overwrite]
+          [--results-dir PATH] [--done-file PATH] [--overwrite] [--architecture mat|ippo]
 
     --selected CONFIG (fixed|varying only) uses the frozen Package-7/8 candidate of CONFIG (go-gc,
     go-sc, gr-gc, gr-sc, ...). Its validation MSE is the default target and its
@@ -53,6 +58,7 @@ function parse_options(arguments)
         "target_mse" => nothing, "extra_fraction" => "0.5", "replicate" => nothing,
         "max_updates" => nothing, "evaluation_interval" => nothing, "save_interval" => "1000",
         "results_dir" => RM_DEFAULT_RESULTS_ROOT, "done_file" => nothing, "overwrite" => false,
+        "architecture" => "mat",
     )
     groups = Int[]
     index = 1
@@ -123,10 +129,12 @@ function parse_options(arguments)
     label = length(groups) == 1 ? group_label(grouping, only(groups)) :
             "$(grouping)_groups_" * join(groups, "-")
     isnothing(selection) || (label = "selected_$(selection.configuration)__" * label)
-    directory = joinpath(abspath(string(values["results_dir"])), string(protocol), label, @sprintf("r%02d", replicate))
+    architecture = normalize_architecture(values["architecture"])
+    directory = joinpath(abspath(string(values["results_dir"])), results_subdirectory(protocol, architecture),
+                         label, @sprintf("r%02d", replicate))
 
     return (
-        protocol, settings, grouping, groups, selection, target_mse, extra_fraction, replicate,
+        protocol, architecture, settings, grouping, groups, selection, target_mse, extra_fraction, replicate,
         seeds = seed_plan(protocol, replicate), max_updates, evaluation_interval, save_interval,
         label, directory, overwrite = Bool(values["overwrite"]),
         done_file = isnothing(values["done_file"]) ? nothing : abspath(string(values["done_file"])),
@@ -139,6 +147,7 @@ function configure_environment!(options)
     protocol = string(options.settings.distillation_protocol)
     sources = protocol_sources(options.protocol)
     ENV["DISTILLATION_PROTOCOL"] = protocol
+    ENV["DISTILLATION_APPRENTICE_ARCHITECTURE"] = architecture_environment(options.architecture)
     ENV["DISTILLATION_AUTOLOAD_PROTOCOL"] = protocol
     ENV["DISTILLATION_SKIP_AUTOLOAD"] = "false"
     ENV["DISTILLATION_GROUP_CHANNELS"] = string(options.grouping === :gc)
@@ -172,7 +181,24 @@ function build_fixed_mask(options)
     return (; mask, active_groups, global_mask, active_inputs = count(global_mask), local_active_inputs = count(!iszero, mask))
 end
 
+# Dense apprentice: same step as train_apprentice! for SimpleNNAPolicy. (The
+# type exists only after Expert_Apprentice.jl is included, so no method
+# signature may name it.)
+function dense_training_step!(model, observations, expert_actions)
+    batch_loss = Ref(NaN)
+    model_gradient = only(Flux.gradient(model) do trial_model
+        loss = mean(abs2, trial_model.mean_network(observations) .- expert_actions)
+        Zygote.ignore() do
+            batch_loss[] = Float64(loss)
+        end
+        return loss
+    end)
+    Flux.update!(model.optimizer_state, model, model_gradient)
+    return batch_loss[]
+end
+
 function training_step!(model, observations, expert_actions)
+    model isa SimpleNNAPolicy && return dense_training_step!(model, observations, expert_actions)
     batch_loss = Ref(NaN)
     encoder_gradient, decoder_gradient = Flux.gradient(model.encoder, model.decoder) do trial_encoder, trial_decoder
         representation, _ = trial_encoder(observations)
@@ -204,6 +230,8 @@ function save_progress!(options, fixed_mask, history; status, model = nothing, b
         group_descriptions = [group_coordinates(options.grouping, group) for group in options.groups],
         label = options.label,
         selected_source = isnothing(options.selection) ? nothing : Dict(pairs(options.selection)),
+        architecture = options.architecture,
+        apprentice_parameter_count = sum(length, Flux.trainables(apprentice); init = 0),
         replicate = options.replicate,
         apprentice_seed = options.seeds.apprentice_seed,
         batch_seed = options.seeds.batch_seed,
@@ -263,7 +291,9 @@ function run_fixed_mask(options)
         return nothing
     end
     Float64(learning_rate) == options.settings.learning_rate || error("Unexpected apprentice learning rate $learning_rate.")
-    EXPERT_APPRENTICE_ARCHITECTURE === :mat || error("This script trains the MAT apprentice only.")
+    string(EXPERT_APPRENTICE_ARCHITECTURE) == architecture_environment(options.architecture) ||
+        error("Loaded apprentice architecture $EXPERT_APPRENTICE_ARCHITECTURE does not match $(options.architecture).")
+    options.architecture === :ippo && !(apprentice isa SimpleNNAPolicy) && error("Expected the dense SimpleNNA apprentice.")
     Float64(Ra) == options.settings.rayleigh || error("Loaded run file has Ra=$(Ra); expected $(options.settings.rayleigh).")
 
     corpus_protocol = options.settings.distillation_protocol
@@ -289,7 +319,9 @@ function run_fixed_mask(options)
     embedding[:, iszero.(fixed_mask.mask)] .= 0
 
     println("Fixed-mask apprentice: $(options.label)")
-    println("  protocol/grouping/groups: $(options.protocol) / $(options.grouping) / $(options.groups)")
+    println("  protocol/architecture: $(options.protocol) / $(options.architecture) ",
+            "($(sum(length, Flux.trainables(model); init = 0)) trainable parameters)")
+    println("  grouping/groups: $(options.grouping) / $(options.groups)")
     println("  global/local active inputs: $(fixed_mask.active_inputs) / $(fixed_mask.local_active_inputs)")
     println("  replicate/seeds: $(options.replicate) / $(options.seeds.apprentice_seed), $(options.seeds.batch_seed)")
     println("  batch/validation batch: $(options.settings.batch_size) / $(options.settings.validation_batch_size)")

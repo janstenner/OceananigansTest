@@ -312,6 +312,16 @@ Sparse Sensing paper.
   scheduler; the worker limit counts all `rmq_`/`rmt_` sessions.
   `reference_groups` reads the frozen selections (Package 8, or the sparsest
   `higher_ra_prod_01` candidate per configuration) for the map outlines.
+  Higher-Ra validation scans (finished 2026-12-07): all GC groups <= 0.015;
+  SC-T is useless except row 1 (4/32 <= 0.03); u at row 2 is the best SC group
+  at every Ra (6.7e-3 / 5.9e-3). Many single u groups beat the validation MSE
+  of the 2-group GO/GR SC selections (1.1-1.5e-2); closed-loop tests decide.
+  Dense apprentice (2026-12-08): `--architecture ippo` (train, test, launcher,
+  maps) uses the Simple-NNA dense apprentice (`simple_nna`, 47,432 parameters)
+  with identical masks, corpus, seeds, and budget. Results and tags carry the
+  suffix `_ippo` (`results/varying_ippo`); maps outline the Simple-NNA study
+  selections (`260908_164659`) and compare MAT and dense per mask
+  (`mat_vs_ippo_validation/test`).
 - `Higher_Ra_Study/Higher_Ra_Study.md`: Implemented expert extraction, local
   distillation corpora, unactuated baselines, and GO/GR production workflow.
 

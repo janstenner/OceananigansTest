@@ -99,11 +99,43 @@ the Higher-Ra terminal-test episodes and seeds (`HR_MASTER_SEED + episode`) and
 the baselines in `Higher_Ra_Study/Baselines/<ra>`. The maps outline the
 sparsest validation-selected GO/GR candidate of `higher_ra_prod_01`.
 
+### Dense IPPO-style apprentice (Ra=1e4)
+
+`--architecture ippo` replaces the MAT apprentice by the parameter-sharing
+dense apprentice of the dense-apprentice (Simple-NNA) study: the Varying-IC
+IPPO actor layout `Dense(360,102) - Dense(102,102) - Dense(102,1)` with GELU,
+47,432 parameters versus 47,698 for the MAT actor, applied independently to
+every agent window. Mask, corpus, seeds (Package-8 replicate 1), batch sizes,
+learning rate, 100,000 updates, validation, and tests are identical, so every
+single-group mask is compared on the same footing for both architectures. The
+dense validation MSE is its plain per-agent prediction error (it has no
+autoregressive decoder), exactly as in the dense-apprentice study.
+
+```bash
+bash Revision/RandomMasks/launch_tmux.sh --architecture ippo --dry-run
+bash Revision/RandomMasks/launch_tmux.sh --architecture ippo
+# afterwards
+bash Revision/RandomMasks/launch_tmux.sh --test --architecture ippo
+julia --project=. Revision/RandomMasks/make_mask_loss_maps.jl --architecture ippo
+```
+
+Results, done markers, and sessions carry the suffix `_ippo`
+(`results/varying_ippo/`, `rmq_varying_ippo_sc007_r01`). The maps outline the
+dense-apprentice study's validation-selected masks. With the MAT scan present,
+the map script also prints a per-channel MAT-versus-dense comparison on
+identical masks and writes `mat_vs_ippo_validation` and `mat_vs_ippo_test`.
+
+Note: training and test schedulers count only their own `rmq_` or `rmt_`
+workers. Running a training queue and a test queue at the same time therefore
+uses up to the sum of both `--parallel` values.
+
 Plateau check after the scan:
 
 ```bash
 julia --project=. Revision/RandomMasks/analyze_plateau.jl --window 10000
 ```
+
+(`--protocol` names the results subdirectory, e.g. `ra5e4` or `varying_ippo`.)
 
 It reports, per mask, the relative drop of the running-best and of the
 1,000-update rolling-mean validation MSE over the last 10,000 updates, writes
@@ -139,7 +171,7 @@ and keeps logs and done markers in `results/queue_test`.
 ## Maps and summary
 
 ```bash
-julia --project=. Revision/RandomMasks/make_mask_loss_maps.jl [--protocol varying|ra5e4|ra1e5]
+julia --project=. Revision/RandomMasks/make_mask_loss_maps.jl [--protocol varying|ra5e4|ra1e5] [--architecture mat|ippo]
 ```
 
 Writes below `results/<protocol>/plots`:

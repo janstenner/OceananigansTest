@@ -35,14 +35,77 @@ const RAYLEIGH_LABEL = Dict("fixed" => "Fixed IC, Ra=1e4", "varying" => "Varying
                             "ra5e4" => "Varying IC, Ra=5e4", "ra1e5" => "Varying IC, Ra=1e5")
 
 function parse_arguments(arguments)
-    values = Dict("protocol" => "varying", "replicate" => "1")
+    values = Dict("protocol" => "varying", "replicate" => "1", "architecture" => "mat")
     for index in 1:2:length(arguments)
         key = replace(arguments[index], r"^--" => "")
         haskey(values, key) && index < length(arguments) || error("Invalid argument $(arguments[index]).")
         values[key] = arguments[index + 1]
     end
     protocol = string(RandomMasks.normalize_protocol(values["protocol"]))
-    return (; protocol, replicate = parse(Int, values["replicate"]))
+    architecture = normalize_architecture(values["architecture"])
+    return (; protocol, architecture, replicate = parse(Int, values["replicate"]))
+end
+
+# --- MAT versus dense IPPO-style apprentice on identical masks ---------------
+
+function comparison_figures(mat_rows, ippo_rows, setting, output)
+    key(r) = (r.grouping, r.index)
+    mat = Dict(key(r) => r for r in mat_rows)
+    pairs_ = [(mat[key(r)], r) for r in ippo_rows if haskey(mat, key(r))]
+    classes = (("GC", r -> r.grouping === :gc, "#555555"), ("SC: T", r -> r.channel == 1, "#277DA1"),
+               ("SC: w", r -> r.channel == 2, "#F2A13A"), ("SC: u", r -> r.channel == 3, "#C0306A"))
+    for (stem, field, axis_type, title) in (
+            ("mat_vs_ippo_validation", :best_mse, "log", "Best validation MSE"),
+            ("mat_vs_ippo_test", :test_deviation_percent, "linear", "Test mean Nu above expert (%)"))
+        traces = AbstractTrace[]
+        values = Float64[]
+        for (name, predicate, color) in classes
+            subset = [(m, d) for (m, d) in pairs_ if predicate(d) && isfinite(getfield(m, field)) && isfinite(getfield(d, field))]
+            isempty(subset) && continue
+            x = [getfield(m, field) for (m, _) in subset]
+            y = [getfield(d, field) for (_, d) in subset]
+            append!(values, x, y)
+            push!(traces, scatter(x = x, y = y, mode = "markers", name = name, text = [d.label for (_, d) in subset],
+                hoverinfo = "text+x+y", marker = attr(color = color, size = 9, opacity = 0.85)))
+        end
+        isempty(values) && continue
+        low, high = extrema(values)
+        push!(traces, scatter(x = [low, high], y = [low, high], mode = "lines", name = "equal",
+                              line = attr(color = "black", dash = "dash")))
+        layout = Layout(
+            title = attr(text = "Identical single-group masks, MAT vs. dense apprentice<br><sub>$title, $setting</sub>",
+                         font = attr(size = 16)),
+            width = 900, height = 750, template = "plotly_white",
+            xaxis = attr(title = "MAT apprentice: $title", type = axis_type, exponentformat = "power"),
+            yaxis = attr(title = "Dense IPPO-style apprentice: $title", type = axis_type, exponentformat = "power"),
+        )
+        save_figure(plot(traces, layout), joinpath(output, stem), 900, 750)
+    end
+end
+
+function print_comparison(mat_rows, ippo_rows)
+    key(r) = (r.grouping, r.index)
+    mat = Dict(key(r) => r for r in mat_rows)
+    println("MAT versus dense IPPO-style apprentice on identical masks:")
+    classes = (("GC", r -> r.grouping === :gc), ("SC", r -> r.grouping === :sc), ("SC: T", r -> r.channel == 1),
+               ("SC: w", r -> r.channel == 2), ("SC: u", r -> r.channel == 3))
+    for (name, predicate) in classes
+        subset = [(mat[key(r)], r) for r in ippo_rows if predicate(r) && haskey(mat, key(r))]
+        isempty(subset) && continue
+        ratio = median([d.best_mse / m.best_mse for (m, d) in subset])
+        @printf("  %-6s n=%2d  median MSE ratio dense/MAT %.2f", name, length(subset), ratio)
+        tested = [(m, d) for (m, d) in subset if isfinite(m.test_deviation_percent) && isfinite(d.test_deviation_percent)]
+        if !isempty(tested)
+            within(rows, limit) = count(r -> r.test_deviation_percent <= limit, rows)
+            mats = first.(tested)
+            denses = last.(tested)
+            @printf("  | within 1%%: MAT %2d, dense %2d  within 5%%: MAT %2d, dense %2d  | MAT<=1%% but dense>5%%: %d, dense<=1%% but MAT>5%%: %d",
+                within(mats, 1), within(denses, 1), within(mats, 5), within(denses, 5),
+                count(((m, d),) -> m.test_deviation_percent <= 1 && d.test_deviation_percent > 5, tested),
+                count(((m, d),) -> d.test_deviation_percent <= 1 && m.test_deviation_percent > 5, tested))
+        end
+        println()
+    end
 end
 
 # Spatial left-to-right order of the phases inside the actuator segment.
@@ -277,12 +340,13 @@ end
 
 function main()
     options = parse_arguments(ARGS)
-    setting = RAYLEIGH_LABEL[options.protocol]
+    setting = RAYLEIGH_LABEL[options.protocol] *
+              (options.architecture === :ippo ? ", dense IPPO-style apprentice" : "")
     empty!(REFERENCES)
-    for (key, methods) in reference_groups(options.protocol)
+    for (key, methods) in reference_groups(options.protocol, options.architecture)
         REFERENCES[key] = join(sort(unique(methods)), "/")
     end
-    root = joinpath(@__DIR__, "results", options.protocol)
+    root = joinpath(@__DIR__, "results", results_subdirectory(options.protocol, options.architecture))
     expert = load_baseline(options.protocol, "expert")
     unactuated = load_baseline(options.protocol, "unactuated")
     unactuated_percent = 100 * (unactuated.mean_state_nusselt - expert.mean_state_nusselt) / expert.mean_state_nusselt
@@ -303,7 +367,13 @@ function main()
         save_figure(scatter_figure(rows, unactuated_percent, setting), joinpath(output, "validation_vs_test"), 1000, 650)
     end
     print_test_summary(rows, expert, unactuated)
+    mat_root = joinpath(@__DIR__, "results", results_subdirectory(options.protocol, :mat))
+    if options.architecture === :ippo && isdir(mat_root)
+        mat_rows = load_rows(mat_root, options.replicate, expert)
+        print_comparison(mat_rows, rows)
+        comparison_figures(mat_rows, rows, RAYLEIGH_LABEL[options.protocol], output)
+    end
     println("Wrote maps to $output")
 end
 
-main()
+abspath(PROGRAM_FILE) == abspath(@__FILE__) && main()
