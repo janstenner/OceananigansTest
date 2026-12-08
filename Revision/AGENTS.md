@@ -322,6 +322,9 @@ Sparse Sensing paper.
   suffix `_ippo` (`results/varying_ippo`); maps outline the Simple-NNA study
   selections (`260908_164659`) and compare MAT and dense per mask
   (`mat_vs_ippo_validation/test`).
+  Since 2026-12-08 a training launch runs the test queue automatically in
+  the same `rm_scheduler` session once all training workers have ended
+  (`--test-parallel`, `--no-test`; Fixed IC is left out of the test phase).
 - `Higher_Ra_Study/Higher_Ra_Study.md`: Implemented expert extraction, local
   distillation corpora, unactuated baselines, and GO/GR production workflow.
 

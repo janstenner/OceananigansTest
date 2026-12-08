@@ -1,21 +1,24 @@
 #!/usr/bin/env bash
 # Starts the fixed-mask scan: one detached tmux session "rm_scheduler" runs
 # run_queue.sh, which keeps up to --parallel worker sessions ("rmq_...") alive
-# and starts the next GC/SC mask whenever a worker finishes.
+# and starts the next GC/SC mask whenever a worker finishes. When all training
+# jobs have finished, the same session runs the closed-loop tests of the
+# trained masks (test queue, "rmt_..." workers), so one command does both.
 #
-#   bash Revision/RandomMasks/launch_tmux.sh                              # Varying Ra=1e4, 32 GC + 96 SC masks
+#   bash Revision/RandomMasks/launch_tmux.sh                              # Varying Ra=1e4: train, then test
 #   bash Revision/RandomMasks/launch_tmux.sh --protocol "ra5e4 ra1e5"     # both Higher-Ra settings in one queue
-#   bash Revision/RandomMasks/launch_tmux.sh --dry-run                    # print the plan only
-#   bash Revision/RandomMasks/launch_tmux.sh --test                       # closed-loop tests of the trained masks
 #   bash Revision/RandomMasks/launch_tmux.sh --architecture ippo          # dense IPPO-style apprentice, Ra=1e4
+#   bash Revision/RandomMasks/launch_tmux.sh --dry-run                    # print the plan only
+#   bash Revision/RandomMasks/launch_tmux.sh --no-test                    # training only
+#   bash Revision/RandomMasks/launch_tmux.sh --test                       # tests only (session "rm_test_scheduler")
 #
-# Every job trains one single-group mask for exactly --updates updates (no
-# target MSE, no early stopping). Relaunching skips jobs with a done marker,
-# so failed or interrupted jobs are retried. With several protocols the jobs
-# are queued one protocol after the other. With --test the scheduler runs in
-# session "rm_test_scheduler", starts "rmt_..." sessions with test_fixed_mask.jl
-# (eight held-out test episodes per mask, best-validation model), and keeps its
-# logs and done markers in results/queue_test.
+# Every training job trains one single-group mask for exactly --updates
+# updates (no target MSE, no early stopping). Relaunching skips jobs with a
+# done marker, so failed or interrupted jobs are retried; this holds for both
+# phases. With several protocols the jobs are queued one protocol after the
+# other. Tests run eight held-out test episodes per mask with the
+# best-validation model and keep their logs and done markers in
+# results/queue_test. Fixed IC has no closed-loop test and is skipped there.
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,6 +26,7 @@ project_root="$(cd "${script_dir}/../.." && pwd)"
 
 protocols="varying"
 parallel=15
+test_parallel=""
 updates=100000
 replicate=1
 openblas_threads=3
@@ -31,6 +35,7 @@ groupings="gc sc"
 scheduler_session="rm_scheduler"
 dry_run=false
 mode="train"
+then_test=true
 architecture="mat"
 
 usage() {
@@ -38,13 +43,15 @@ usage() {
 Usage: bash Revision/RandomMasks/launch_tmux.sh [options]
   --protocol "P ..."         fixed|varying|ra5e4|ra1e5, several separated by spaces, default: ${protocols}
   --parallel N               concurrent workers, default: ${parallel}
+  --test-parallel N          concurrent test workers, default: same as --parallel
   --updates N                exact updates per mask, default: ${updates}
   --replicate 1|2|3          seed replicate of the regularized study, default: ${replicate}
   --openblas-threads N       default: ${openblas_threads}
   --omp-threads N            default: ${omp_threads}
   --groupings "gc sc"        default: "${groupings}"
   --architecture mat|ippo    apprentice: MAT or parameter-matched dense IPPO-style network, default: ${architecture}
-  --test                    run the closed-loop tests instead of training
+  --no-test                  train only, do not start the tests afterwards
+  --test                     run only the closed-loop tests of already trained masks
   --dry-run                  print the plan without starting anything
 USAGE
 }
@@ -53,18 +60,21 @@ while (($# > 0)); do
     case "$1" in
         --protocol|--protocols) protocols="$2"; shift 2 ;;
         --parallel) parallel="$2"; shift 2 ;;
+        --test-parallel) test_parallel="$2"; shift 2 ;;
         --updates) updates="$2"; shift 2 ;;
         --replicate) replicate="$2"; shift 2 ;;
         --openblas-threads) openblas_threads="$2"; shift 2 ;;
         --omp-threads) omp_threads="$2"; shift 2 ;;
         --groupings) groupings="$2"; shift 2 ;;
         --architecture) architecture="$2"; shift 2 ;;
+        --no-test) then_test=false; shift ;;
         --test) mode="test"; shift ;;
         --dry-run) dry_run=true; shift ;;
         --help|-h) usage; exit 0 ;;
         *) echo "Unknown option $1" >&2; usage >&2; exit 2 ;;
     esac
 done
+test_parallel="${test_parallel:-$parallel}"
 
 [[ -n "${protocols// /}" ]] || { echo "No protocol given." >&2; exit 2; }
 case "$architecture" in
@@ -72,52 +82,62 @@ case "$architecture" in
     ippo) architecture_suffix="_ippo" ;;
     *) echo "Invalid architecture $architecture (mat or ippo)." >&2; exit 2 ;;
 esac
+test_protocols=""
 for protocol in $protocols; do
     case "$protocol" in
         fixed|varying|ra5e4|ra1e5) ;;
         *) echo "Invalid protocol $protocol" >&2; exit 2 ;;
     esac
-    if [[ "$mode" == "test" && "$protocol" == "fixed" ]]; then
-        echo "Closed-loop tests exist for varying, ra5e4, and ra1e5 only." >&2; exit 2
+    if [[ "$protocol" == "fixed" ]]; then
+        [[ "$mode" == "test" ]] && { echo "Closed-loop tests exist for varying, ra5e4, and ra1e5 only." >&2; exit 2; }
+    else
+        test_protocols="${test_protocols:+$test_protocols }$protocol"
     fi
 done
-for value in "$parallel" "$updates" "$replicate" "$openblas_threads" "$omp_threads"; do
+for value in "$parallel" "$test_parallel" "$updates" "$replicate" "$openblas_threads" "$omp_threads"; do
     [[ "$value" =~ ^[1-9][0-9]*$ ]] || { echo "Expected a positive integer, got '$value'." >&2; exit 2; }
 done
 for grouping in $groupings; do
     [[ "$grouping" == "gc" || "$grouping" == "sc" ]] || { echo "Invalid grouping $grouping" >&2; exit 2; }
 done
+[[ "$mode" == "test" ]] && then_test=false
+[[ -z "$test_protocols" ]] && then_test=false
 
-state_dir="${script_dir}/results/queue"
-worker_prefix="rmq"
+train_state_dir="${script_dir}/results/queue"
+test_state_dir="${script_dir}/results/queue_test"
 if [[ "$mode" == "test" ]]; then
-    state_dir="${script_dir}/results/queue_test"
     scheduler_session="rm_test_scheduler"
-    worker_prefix="rmt"
 fi
 masks_per_protocol=0
 for grouping in $groupings; do
     [[ "$grouping" == "gc" ]] && masks_per_protocol=$((masks_per_protocol + 32)) || masks_per_protocol=$((masks_per_protocol + 96))
 done
-protocol_count=$(wc -w <<< "$protocols")
-job_count=$((masks_per_protocol * protocol_count))
+replicate_tag="r$(printf '%02d' "$replicate")"
 
-echo "Fixed-mask scan (${mode})"
-echo "  protocols='${protocols}' architecture=${architecture} groupings='${groupings}' jobs=${job_count} (${masks_per_protocol} per protocol)"
+complete_count() {  # complete_count STATE_DIR PROTOCOLS
+    local total=0 protocol count
+    for protocol in $2; do
+        count=$(find "$1/done" -name "${protocol}${architecture_suffix}_[gs]c[0-9]*_${replicate_tag}.done" 2>/dev/null | wc -l)
+        total=$((total + count))
+    done
+    echo "$total"
+}
+
+echo "Fixed-mask scan"
+echo "  protocols='${protocols}' architecture=${architecture} groupings='${groupings}' replicate=${replicate}"
+echo "  OPENBLAS_NUM_THREADS=${openblas_threads} OMP_NUM_THREADS=${omp_threads}; scheduler session: ${scheduler_session}"
 if [[ "$mode" == "train" ]]; then
-    echo "  updates=${updates} (exact) replicate=${replicate} parallel=${parallel}"
-else
-    echo "  closed-loop test: 8 test episodes per mask, best-validation model, replicate=${replicate} parallel=${parallel}"
+    echo "  1. training: $((masks_per_protocol * $(wc -w <<< "$protocols"))) masks, ${updates} updates each, parallel=${parallel}," \
+         "already complete: $(complete_count "$train_state_dir" "$protocols")  (workers rmq_<protocol>${architecture_suffix}_<grouping><index>_${replicate_tag}, ${train_state_dir})"
 fi
-echo "  OPENBLAS_NUM_THREADS=${openblas_threads} OMP_NUM_THREADS=${omp_threads}"
-echo "  logs/done markers: ${state_dir}"
-echo "  scheduler session: ${scheduler_session}; worker sessions: ${worker_prefix}_<protocol>${architecture_suffix}_<grouping><index>_r$(printf '%02d' "$replicate")"
-existing=0
-for protocol in $protocols; do
-    count=$(find "${state_dir}/done" -name "${protocol}${architecture_suffix}_[gs]c[0-9]*_r$(printf '%02d' "$replicate").done" 2>/dev/null | wc -l)
-    existing=$((existing + count))
-done
-echo "  already complete (skipped): ${existing}"
+if [[ "$mode" == "test" || "$then_test" == true ]]; then
+    step=$([[ "$mode" == "test" ]] && echo 1 || echo 2)
+    echo "  ${step}. closed-loop tests: $((masks_per_protocol * $(wc -w <<< "$test_protocols"))) masks of '${test_protocols}', 8 episodes each, parallel=${test_parallel}," \
+         "already complete: $(complete_count "$test_state_dir" "$test_protocols")  (workers rmt_..., ${test_state_dir})"
+    [[ "$mode" == "train" ]] && echo "     starts automatically once every training worker has finished"
+elif [[ "$mode" == "train" ]]; then
+    echo "  no closed-loop tests afterwards"
+fi
 
 if [[ "$dry_run" == true ]]; then
     echo "Dry run: nothing started."
@@ -130,10 +150,28 @@ if tmux has-session -t "=${scheduler_session}" 2>/dev/null; then
     exit 1
 fi
 
-mkdir -p "${state_dir}/logs"
-scheduler_log="${state_dir}/logs/scheduler_$(date '+%Y%m%dT%H%M%S').log"
-printf -v scheduler_command 'bash %q %q %q %q %q %q %q %q %q %q %q %q 2>&1 | tee -a %q' \
-    "${script_dir}/run_queue.sh" "$protocols" "$parallel" "$updates" "$replicate" \
-    "$openblas_threads" "$omp_threads" "$groupings" "$project_root" "$state_dir" "$mode" "$architecture" "$scheduler_log"
+stamp=$(date '+%Y%m%dT%H%M%S')
+queue_command() {  # queue_command MODE PROTOCOLS PARALLEL STATE_DIR -> one shell command with its own log
+    local log="$4/logs/scheduler_${stamp}.log"
+    mkdir -p "$4/logs"
+    printf 'bash %q %q %q %q %q %q %q %q %q %q %q %q 2>&1 | tee -a %q' \
+        "${script_dir}/run_queue.sh" "$2" "$3" "$updates" "$replicate" \
+        "$openblas_threads" "$omp_threads" "$groupings" "$project_root" "$4" "$1" "$architecture" "$log"
+}
+
+if [[ "$mode" == "test" ]]; then
+    scheduler_command=$(queue_command test "$test_protocols" "$test_parallel" "$test_state_dir")
+    logs="${test_state_dir}/logs/scheduler_${stamp}.log"
+else
+    scheduler_command=$(queue_command train "$protocols" "$parallel" "$train_state_dir")
+    logs="${train_state_dir}/logs/scheduler_${stamp}.log"
+    if [[ "$then_test" == true ]]; then
+        # The test phase starts after the training queue has waited for all its
+        # workers. Masks whose training failed have no model; their test fails
+        # quickly and gets no done marker.
+        scheduler_command="${scheduler_command}; echo; echo \"[\$(date '+%Y-%m-%d %H:%M:%S')] Training phase finished, starting closed-loop tests.\"; $(queue_command test "$test_protocols" "$test_parallel" "$test_state_dir")"
+        logs="${logs} and ${test_state_dir}/logs/scheduler_${stamp}.log"
+    fi
+fi
 tmux new-session -d -s "$scheduler_session" "$scheduler_command"
-echo "Started. Follow with: tmux attach -t ${scheduler_session}   (log: ${scheduler_log})"
+echo "Started. Follow with: tmux attach -t ${scheduler_session}   (logs: ${logs})"

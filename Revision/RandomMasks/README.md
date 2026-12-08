@@ -75,6 +75,15 @@ whose session is still running, so failed or interrupted masks are retried
 `--updates`, `--replicate`, `--openblas-threads`, `--groupings`, `--protocol`
 (one or several of `fixed varying ra5e4 ra1e5`, default `varying`).
 
+After the training queue has finished (all its workers ended), the same
+`rm_scheduler` session automatically runs the closed-loop tests of the
+trained masks (see "Closed-loop tests"), so one command trains and tests.
+`--test-parallel N` sets the number of test workers (default: `--parallel`),
+`--no-test` trains only, and `--test` runs the tests only. Fixed IC has no
+closed-loop test and is left out of the test phase. A mask whose training
+failed has no model; its test fails quickly without a done marker, and a
+relaunch retries both.
+
 ### Higher Rayleigh numbers (Ra=5e4, Ra=1e5)
 
 The protocols `ra5e4` and `ra1e5` repeat the scan with the Higher-Ra study
@@ -85,9 +94,8 @@ and its replicate seed plan. Both Rayleigh numbers fit into one queue:
 
 ```bash
 bash Revision/RandomMasks/launch_tmux.sh --protocol "ra5e4 ra1e5" --dry-run
-bash Revision/RandomMasks/launch_tmux.sh --protocol "ra5e4 ra1e5"
-# afterwards
-bash Revision/RandomMasks/launch_tmux.sh --test --protocol "ra5e4 ra1e5"
+bash Revision/RandomMasks/launch_tmux.sh --protocol "ra5e4 ra1e5"          # training, then tests
+bash Revision/RandomMasks/launch_tmux.sh --test --protocol "ra5e4 ra1e5"   # tests only (already trained)
 julia --project=. Revision/RandomMasks/make_mask_loss_maps.jl --protocol ra5e4
 julia --project=. Revision/RandomMasks/make_mask_loss_maps.jl --protocol ra1e5
 ```
@@ -113,9 +121,7 @@ autoregressive decoder), exactly as in the dense-apprentice study.
 
 ```bash
 bash Revision/RandomMasks/launch_tmux.sh --architecture ippo --dry-run
-bash Revision/RandomMasks/launch_tmux.sh --architecture ippo
-# afterwards
-bash Revision/RandomMasks/launch_tmux.sh --test --architecture ippo
+bash Revision/RandomMasks/launch_tmux.sh --architecture ippo                # training, then tests
 julia --project=. Revision/RandomMasks/make_mask_loss_maps.jl --architecture ippo
 ```
 
@@ -125,9 +131,11 @@ dense-apprentice study's validation-selected masks. With the MAT scan present,
 the map script also prints a per-channel MAT-versus-dense comparison on
 identical masks and writes `mat_vs_ippo_validation` and `mat_vs_ippo_test`.
 
-Note: training and test schedulers count only their own `rmq_` or `rmt_`
+Note: training and test queues count only their own `rmq_` or `rmt_`
 workers. Running a training queue and a test queue at the same time therefore
-uses up to the sum of both `--parallel` values.
+uses up to the sum of both `--parallel` values. Two test queues at the same
+time (for example the test phase of one launch and a separate `--test`
+launch) share their limit.
 
 Plateau check after the scan:
 
@@ -164,9 +172,10 @@ records the full-state Nusselt number `state_Nu` after every step. The model
 choice uses validation data only (`--model final` tests the final model
 instead). The test needs no distillation corpus. Each episode is stored in
 `<label>/rXX/test_best/episodes/`, so an interrupted test resumes; the summary
-is `test_best/test_results.jld2`. The scheduler runs in session
-`rm_test_scheduler`, starts `rmt_...` worker sessions (15 parallel, OpenBLAS 3),
-and keeps logs and done markers in `results/queue_test`.
+is `test_best/test_results.jld2`. The tests start automatically after a
+training launch; `--test` starts them alone in session `rm_test_scheduler`.
+Both start `rmt_...` worker sessions (15 parallel by default, OpenBLAS 3) and
+keep logs and done markers in `results/queue_test`.
 
 ## Maps and summary
 
