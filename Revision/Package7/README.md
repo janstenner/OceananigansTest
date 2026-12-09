@@ -71,6 +71,25 @@ The launcher uses no `systemd-inhibit` wrapper.
 The editable grids live only in `P7_STRENGTH_GRIDS` in `Package7Study.jl`.
 Every grid uses a factor of 2.5 between adjacent strengths.
 
+## Baseline strength extension (revision)
+
+For Reviewer 2, Comment 5 (Group Lasso/GrOWL candidates at the edge of their
+grids), `P7_EXTENSION_GRIDS` adds strengths for the affected baselines:
+Group Lasso GC `0.0005, 0.00125` and GrOWL GC `0.00019, 0.00075`.
+`--extension` trains only these strengths (three replicates each, same seeds)
+inside the existing experiment and starts one analysis worker per configuration
+that pools the original and the new strengths into
+`<config>/analysis_extended/` (Pareto front, frozen candidate, closed-loop
+test). The paper `<config>/analysis/` directories are not touched. GrOWL-GC
+reuses the custom mask thresholds `0.02 0.04 0.08` of its original launch
+(`P7_EXTENSION_THRESHOLDS`). The original runs must be present in the
+result directory.
+
+```bash
+bash Revision/Package7/launch_tmux.sh --extension --experiment-id 260830_173924 --preview
+bash Revision/Package7/launch_tmux.sh --extension --experiment-id 260830_173924
+```
+
 ## Result layout
 
 Each run is stored below:

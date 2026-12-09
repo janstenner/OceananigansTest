@@ -598,6 +598,20 @@ through 17 groups inclusive. Analyzer and paper Pareto plots label the complete
 tested sweep. The paper mask figure displays the 17-group candidate for GR-SC;
 the other configurations retain their `0.02`-selected masks.
 
+## Package 7/8 Baseline Strength Extension (2026-12-09)
+
+Prepared for Reviewer 2, Comment 5. `P7_/P8_EXTENSION_GRIDS` extend Group
+Lasso GC (P7, P8: `0.0005, 0.00125`), Group Lasso SC (P8: `0.001`), and GrOWL
+GC (P7, P8: `0.00019, 0.00075`). The selected original candidates of these
+configurations lay at the strongest grid strength; GrOWL GC already collapses at
+`0.0003`, hence the intermediate value. `launch_tmux.sh --extension
+--experiment-id <paper id>` trains only the new strengths (27 runs in total) and
+writes the pooled analysis to `<config>/analysis_extended/` through the analysis
+worker's new `--analysis-name` option, leaving the paper `analysis/` artifacts
+and `make_paper_figures.jl` unchanged. GrOWL GC reuses its original custom
+thresholds `0.02 0.04 0.08` (`P*_EXTENSION_THRESHOLDS`). The runs use the
+current distillation code; the original runs date from 2026-08-30/31.
+
 ## Maintenance Rules
 
 - Keep `Implementation_Plan.md` synchronized with revision-scope decisions and

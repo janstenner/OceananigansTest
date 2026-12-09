@@ -26,12 +26,13 @@ function parse_arguments(arguments)
         "timeout_seconds" => 14 * 24 * 60 * 60,
         "expected_updates" => P8_UPDATES,
         "retry_failed" => false,
+        "analysis_name" => "analysis",
     )
     index = 1
     while index <= length(arguments)
         argument = arguments[index]
         if argument == "--help"
-            println("Usage: analyze_configuration_worker.jl --experiment-id ID --config NAME --strength VALUE [--strength VALUE ...] [--results-dir PATH] [--poll-seconds N] [--timeout-seconds N]")
+            println("Usage: analyze_configuration_worker.jl --experiment-id ID --config NAME --strength VALUE [--strength VALUE ...] [--results-dir PATH] [--poll-seconds N] [--timeout-seconds N] [--analysis-name NAME]")
             return nothing
         elseif argument == "--retry-failed"
             values["retry_failed"] = true
@@ -54,6 +55,10 @@ function parse_arguments(arguments)
     strengths = unique(Float64.(values["strengths"]))
     isempty(strengths) && error("At least one --strength is required.")
     all(strength -> isfinite(strength) && strength > 0, strengths) || error("Strengths must be finite and positive.")
+    analysis_name = string(values["analysis_name"])
+    occursin(r"^analysis[A-Za-z0-9_-]*$", analysis_name) || error(
+        "--analysis-name must start with 'analysis' and contain only letters, digits, underscores, and hyphens.",
+    )
     return (
         experiment_id = normalize_experiment_id(values["experiment_id"]),
         configuration = normalize_configuration(values["config"]),
@@ -63,6 +68,7 @@ function parse_arguments(arguments)
         timeout_seconds = parse(Int, string(values["timeout_seconds"])),
         expected_updates = parse(Int, string(values["expected_updates"])),
         retry_failed = Bool(values["retry_failed"]),
+        analysis_name,
     )
 end
 
@@ -579,7 +585,7 @@ function clear_selected_candidate_test!(output)
 end
 
 function analyze_completed_runs(options, jobs)
-    output = analysis_directory(options.results_root, options.experiment_id, options.configuration)
+    output = analysis_directory(options.results_root, options.experiment_id, options.configuration, options.analysis_name)
     mkpath(output)
     records = reduce(vcat, (load_run_records(options, job) for job in jobs); init = Dict{Symbol, Any}[])
     strengths = observed_strengths(records)
@@ -609,7 +615,7 @@ function analyze_completed_runs(options, jobs)
     legacy_data_path = joinpath(output, "pareto_points.jld2")
     isfile(legacy_data_path) && rm(legacy_data_path; force = true)
     write_status!(
-        analysis_status_path(options.results_root, options.experiment_id, options.configuration);
+        analysis_status_path(options.results_root, options.experiment_id, options.configuration, options.analysis_name);
         state = :complete,
         experiment_id = options.experiment_id,
         configuration = options.configuration,
@@ -638,7 +644,7 @@ end
 function analysis_main(arguments = ARGS)
     options = parse_arguments(arguments)
     isnothing(options) && return nothing
-    status = analysis_status_path(options.results_root, options.experiment_id, options.configuration)
+    status = analysis_status_path(options.results_root, options.experiment_id, options.configuration, options.analysis_name)
     try
         write_status!(status; state = :waiting, experiment_id = options.experiment_id,
                       configuration = options.configuration,

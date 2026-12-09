@@ -62,6 +62,26 @@ bash Revision/Package8/launch_tmux.sh \
 `--preview`, `--retry-failed`, `--results-dir`, `--openblas-threads`, and
 `--omp-threads` behave as in Package 7. The BLAS/OpenMP defaults are 3/1.
 
+## Baseline strength extension (revision)
+
+For Reviewer 2, Comment 5 (Group Lasso/GrOWL candidates at the edge of their
+grids), `P8_EXTENSION_GRIDS` adds strengths for the affected baselines:
+Group Lasso GC `0.0005, 0.00125`, Group Lasso SC `0.001`, and GrOWL GC
+`0.00019, 0.00075`.
+`--extension` trains only these strengths (three replicates each, same seeds)
+inside the existing experiment and starts one analysis worker per configuration
+that pools the original and the new strengths into
+`<config>/analysis_extended/` (Pareto front, frozen candidate, closed-loop
+test). The paper `<config>/analysis/` directories are not touched. GrOWL-GC
+reuses the custom mask thresholds `0.02 0.04 0.08` of its original launch
+(`P8_EXTENSION_THRESHOLDS`). The original runs must be present in the
+result directory.
+
+```bash
+bash Revision/Package8/launch_tmux.sh --extension --experiment-id 260830_231109 --preview
+bash Revision/Package8/launch_tmux.sh --extension --experiment-id 260830_231109
+```
+
 ## Outputs
 
 Training retains atomic resume state and Pareto checkpoints. Evaluation shards
