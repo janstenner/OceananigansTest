@@ -90,6 +90,17 @@ bash Revision/Package7/launch_tmux.sh --extension --experiment-id 260830_173924 
 bash Revision/Package7/launch_tmux.sh --extension --experiment-id 260830_173924
 ```
 
+The paper GrOWL-GC runs (custom thresholds) live in the separate experiment
+`260831_172907`, while the extension trained its GrOWL-GC strengths in `260830_173924`.
+Pool both with an analysis-only launch; the result is written to
+`260831_172907/growl-gc/analysis_extended/`, and `260830_173924/growl-gc/analysis_extended/`
+is obsolete:
+
+```bash
+bash Revision/Package7/launch_tmux.sh --extension --analysis-only --config growl-gc \
+  --experiment-id 260831_172907 --extension-experiment-id 260830_173924
+```
+
 ## Result layout
 
 Each run is stored below:

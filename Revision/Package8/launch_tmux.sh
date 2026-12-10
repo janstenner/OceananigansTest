@@ -17,6 +17,7 @@ preview=false
 analysis_only=false
 retry_failed=false
 extension=false
+extension_experiment_id=""
 planned=0
 submitted=0
 skipped=0
@@ -49,6 +50,11 @@ Options:
                         extension grid (Group Lasso/GrOWL) and pool them with
                         the original grid in <config>/analysis_extended. The
                         paper <config>/analysis directories stay untouched.
+  --extension-experiment-id ID
+                        With --extension --analysis-only: take the extension
+                        strengths from experiment ID and the original grid
+                        from --experiment-id (used for growl-gc, whose original
+                        runs live in a separate experiment).
   --results-dir PATH    Override the Package-8 result root.
   --openblas-threads N  OpenBLAS threads per worker (default: 3).
   --omp-threads N       OpenMP threads per worker (default: 1).
@@ -97,6 +103,11 @@ while (($#)); do
         --analysis-only) analysis_only=true ;;
         --retry-failed) retry_failed=true ;;
         --extension) extension=true ;;
+        --extension-experiment-id)
+            (($# >= 2)) || { echo "Missing value after --extension-experiment-id." >&2; exit 2; }
+            extension_experiment_id="$2"
+            shift
+            ;;
         --help) usage; exit 0 ;;
         *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -112,6 +123,16 @@ export OMP_NUM_THREADS="${omp_threads}"
     echo "--analysis-only requires --experiment-id so the existing runs can be located." >&2
     exit 2
 }
+if [[ -n "${extension_experiment_id}" ]]; then
+    [[ "${extension}" == true && "${analysis_only}" == true ]] || {
+        echo "--extension-experiment-id requires --extension and --analysis-only." >&2
+        exit 2
+    }
+    [[ -d "${results_directory}/${extension_experiment_id}" ]] || {
+        echo "Experiment directory ${results_directory}/${extension_experiment_id} does not exist." >&2
+        exit 2
+    }
+fi
 if [[ "${extension}" == true ]]; then
     [[ -n "${experiment_id}" ]] || {
         echo "--extension requires --experiment-id of the existing experiment." >&2
@@ -273,6 +294,7 @@ for configuration in "${selected_configurations[@]}"; do
     done
     [[ "${retry_failed}" == false ]] || analysis_command+=(--retry-failed)
     [[ "${extension}" == false ]] || analysis_command+=(--analysis-name analysis_extended)
+    [[ -z "${extension_experiment_id}" ]] || analysis_command+=(--extension-experiment-id "${extension_experiment_id}")
     start_session "${session}" analysis "${configuration}" "${strengths[*]}" 0 "${analysis_command[@]}"
 done
 
@@ -294,6 +316,7 @@ mv "${job_manifest}.tmp" "${job_manifest}"
     echo "analysis_only=${analysis_only}"
     echo "retry_failed=${retry_failed}"
     echo "extension=${extension}"
+    echo "extension_experiment_id=${extension_experiment_id}"
     echo "openblas_threads=${openblas_threads}"
     echo "omp_threads=${omp_threads}"
     echo "planned_sessions=${planned}"

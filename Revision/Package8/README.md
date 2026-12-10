@@ -82,6 +82,17 @@ bash Revision/Package8/launch_tmux.sh --extension --experiment-id 260830_231109 
 bash Revision/Package8/launch_tmux.sh --extension --experiment-id 260830_231109
 ```
 
+The paper GrOWL-GC runs (custom thresholds) live in the separate experiment
+`260831_172935`, while the extension trained its GrOWL-GC strengths in `260830_231109`.
+Pool both with an analysis-only launch; the result is written to
+`260831_172935/growl-gc/analysis_extended/`, and `260830_231109/growl-gc/analysis_extended/`
+is obsolete:
+
+```bash
+bash Revision/Package8/launch_tmux.sh --extension --analysis-only --config growl-gc \
+  --experiment-id 260831_172935 --extension-experiment-id 260830_231109
+```
+
 ## Outputs
 
 Training retains atomic resume state and Pareto checkpoints. Evaluation shards

@@ -611,6 +611,14 @@ worker's new `--analysis-name` option, leaving the paper `analysis/` artifacts
 and `make_paper_figures.jl` unchanged. GrOWL GC reuses its original custom
 thresholds `0.02 0.04 0.08` (`P*_EXTENSION_THRESHOLDS`). The runs use the
 current distillation code; the original runs date from 2026-08-30/31.
+The paper GrOWL-GC runs were relaunched with these thresholds under separate
+experiment IDs (P7 `260831_172907`, P8 `260831_172935`) and later copied into the
+local 30 August folders; their stored `experiment_id` is the 31 August one. The
+extension trained GrOWL GC in the 30 August experiments, so its pooled analysis
+there is invalid. The analysis worker's `--extension-experiment-id` (launcher:
+`--extension --analysis-only --config growl-gc --experiment-id <260831 id>
+--extension-experiment-id <260830 id>`) loads the extension strengths from the
+second experiment and writes `260831_*/growl-gc/analysis_extended/`.
 
 ## Maintenance Rules
 
