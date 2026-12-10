@@ -362,15 +362,15 @@ Run files must never generate or mutate corpus entries.
 `MAT_Stability/prepare_runs.jl` freezes five deterministic run/IC seed pairs and
 the complete Varying-IC selection sequence in `results/run_plan.jld2` before
 launch. `MAT_Stability/run_worker.jl` owns one
-protocol/replicate/configuration. The three configuration workers in a
+protocol/replicate/configuration. The five configuration workers in a
 replicate load the same policy seed and explicit IC sequence from that plan.
 The fixed and varying budgets are exactly 2,000 and 4,000 completed episodes
 per configuration, respectively.
 
 The package must preserve the paired-design checks: every worker records the
 initial hashes/probes and the collector verifies that common parameter arrays,
-policy RNG probes, and IC probes are equal across all three configurations;
-the complete initial networks of `modified_half` and `modified_full` are
+policy RNG probes, and IC probes are equal across all five configurations;
+the complete initial networks of all value-branch configurations (Modified 1-4) are
 byte-identical; Varying-IC selection traces are equal within a replicate.
 Separate value-chain parameters must match the main chain initially without
 sharing mutable arrays.
@@ -378,7 +378,7 @@ sharing mutable arrays.
 Each completed configuration is written atomically to a descriptive JLD2 path.
 Per-result lock directories prevent duplicate workers, and matching complete
 files are omitted from later manifests. Failed configurations retain their
-error and partial histories. Production launch uses 15 detached tmux sessions
+error and partial histories. Production launch uses up to 25 detached tmux sessions
 per selected protocol so workers survive SSH disconnects.
 
 `MAT_Stability/launch_tmux.sh` must support selecting all workers, only Fixed
@@ -394,6 +394,20 @@ final-performance outputs each combine Fixed IC and Varying IC into a two-panel
 figure with one shared horizontal legend below both panels and paper-readable
 typography.
 Generated result trees are ignored by Git.
+
+Since 2026-12-10 (Reviewer 2, Minor Comment 2) the ablation is cumulative with
+five configurations: `python_like` (Non-modified), `modified_value_branch`
+(Modified 1: separate value chain), `modified_attention_order` (Modified 2:
++ cross-attention first), `modified_half` (Modified 3: + LayerNorm off), and
+`modified_full` (Modified 4: + mean tokens, the fully modified MAT). Paper
+plots and artifacts use these names; `CONFIG_DISPLAY_NAMES` in
+`MATStabilityExperiment.jl` holds them. `modified_half`/`modified_full` keep
+their internal names so existing results and the MAT-IPPO/MaskedTraining
+imports stay valid. The frozen plan may list a subset of the configurations.
+Existing complete results are compared only by run-file and RL `agent_mat.jl`
+hashes; a mismatch stops job preparation (no silent retraining). All 30
+original results use RL `b48263c`. `launch_tmux.sh --configs
+modified_value_branch,modified_attention_order` starts only the 20 new runs.
 
 ## Varying-IC Corpus Design
 

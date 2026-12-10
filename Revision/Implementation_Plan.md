@@ -52,6 +52,14 @@ Nicht Teil dieses Plans sind ein Reward-Modul oder Reward-Estimator-Training, zu
     Rückführung der Actions.
   - Vergleich von `modified_full` mit den Änderungen aus `modified_half` und
     zusätzlicher autoregressiver Rückführung der vorhergesagten Mittelwerte.
+  - Ergänzung 2026-12-10 (Reviewer 2, Minor Comment 2): zwei Zwischenstufen
+    `modified_value_branch` (nur separate Value-Chain) und
+    `modified_attention_order` (zusätzlich Cross-Attention zuerst), sodass jede
+    Änderung einzeln zugeschaltet wird. Paper-Namen: Non-modified,
+    Modified 1 (`modified_value_branch`), Modified 2
+    (`modified_attention_order`), Modified 3 (`modified_half`) und
+    Modified 4 (`modified_full`, vollständig modifizierter MAT). 20 neue Runs
+    mit demselben Seed-Plan und RL `b48263c`.
   - Revidierte MAT-Defaults mit separater Value-Chain und autoregressiver Rückführung vorhergesagter Mittelwerte; LayerNorm und Self-Attention vor Cross-Attention sind standardmäßig deaktivierte, konfigurierbare Varianten, und sämtliche Legacy-Dropout-Defaults stehen auf `0.0`.
   - Fünf gepaarte Runs pro Konfiguration unter Fixed IC mit jeweils exakt
     2.000 Episoden sowie fünf gepaarte Runs pro Konfiguration unter Varying IC
